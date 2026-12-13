@@ -1,0 +1,298 @@
+//! End-to-end HTTP tests against a real server instance on an ephemeral port.
+
+mod common;
+use common::fixture;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+use tinyllm::model::Model;
+use tinyllm::server::{serve, AppState, ServerOptions};
+use tinyllm::tokenizer::Tokenizer;
+
+fn start(api_key: Option<&str>, max_conn: usize) -> SocketAddr {
+    let model = Model::open(fixture("tiny_q8_0.gguf")).unwrap();
+    let tok = Tokenizer::from_gguf(model.gguf()).unwrap();
+    let opts = ServerOptions {
+        model_name: "tiny".into(),
+        api_key: api_key.map(String::from),
+        max_tokens_cap: 32,
+        n_ctx: 128,
+        max_body_bytes: 4096,
+        max_connections: max_conn,
+        request_timeout: Duration::from_millis(600),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(AppState::new(model, tok, opts));
+    std::thread::spawn(move || {
+        let _ = serve(listener, state);
+    });
+    addr
+}
+
+struct Resp {
+    status: u16,
+    headers: String,
+    body: String,
+}
+
+fn raw(addr: SocketAddr, request: &[u8]) -> Resp {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.write_all(request).unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    Resp { status, headers: head.to_string(), body: body.to_string() }
+}
+
+fn http(addr: SocketAddr, method: &str, path: &str, auth: Option<&str>, body: Option<&Value>) -> Resp {
+    let b = body.map(|v| v.to_string()).unwrap_or_default();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n", b.len());
+    if let Some(a) = auth {
+        req.push_str(&format!("Authorization: Bearer {a}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(&b);
+    raw(addr, req.as_bytes())
+}
+
+#[test]
+fn health_models_and_routing() {
+    let a = start(None, 8);
+    let r = http(a, "GET", "/health", None, None);
+    assert_eq!((r.status, r.body.as_str()), (200, "{\"status\":\"ok\"}"));
+    let r = http(a, "GET", "/v1/models", None, None);
+    assert_eq!(r.status, 200);
+    assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap()["data"][0]["id"], "tiny");
+    assert_eq!(http(a, "GET", "/nope", None, None).status, 404);
+    assert_eq!(http(a, "DELETE", "/v1/completions", None, None).status, 405);
+    assert_eq!(http(a, "POST", "/health", None, None).status, 405);
+}
+
+#[test]
+fn completion_non_streaming_has_openai_shape() {
+    let a = start(None, 8);
+    let r = http(
+        a,
+        "POST",
+        "/v1/completions",
+        None,
+        Some(&json!({"prompt": "the thing", "max_tokens": 7, "temperature": 0})),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["object"], "text_completion");
+    assert!(v["choices"][0]["text"].is_string());
+    assert_eq!(v["choices"][0]["finish_reason"], "length");
+    assert_eq!(v["usage"]["completion_tokens"], 7);
+    assert_eq!(
+        v["usage"]["total_tokens"].as_u64().unwrap(),
+        v["usage"]["prompt_tokens"].as_u64().unwrap() + 7
+    );
+    assert!(r.headers.contains("application/json"));
+}
+
+#[test]
+fn greedy_completions_are_deterministic_over_http() {
+    let a = start(None, 8);
+    let body = json!({"prompt": "in the", "max_tokens": 12, "temperature": 0});
+    let x = http(a, "POST", "/v1/completions", None, Some(&body)).body;
+    let y = http(a, "POST", "/v1/completions", None, Some(&body)).body;
+    let (x, y): (Value, Value) = (serde_json::from_str(&x).unwrap(), serde_json::from_str(&y).unwrap());
+    assert_eq!(x["choices"][0]["text"], y["choices"][0]["text"]);
+}
+
+#[test]
+fn streaming_emits_sse_events_and_done() {
+    let a = start(None, 8);
+    let nonstream = http(
+        a,
+        "POST",
+        "/v1/completions",
+        None,
+        Some(&json!({"prompt": "and the", "max_tokens": 10, "temperature": 0})),
+    );
+    let want = serde_json::from_str::<Value>(&nonstream.body).unwrap()["choices"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let r = http(
+        a,
+        "POST",
+        "/v1/completions",
+        None,
+        Some(&json!({"prompt": "and the", "max_tokens": 10, "temperature": 0, "stream": true})),
+    );
+    assert_eq!(r.status, 200);
+    assert!(r.headers.contains("text/event-stream"));
+    assert!(r.body.trim_end().ends_with("data: [DONE]"));
+    let mut text = String::new();
+    let mut last_finish = Value::Null;
+    for line in r.body.lines().filter(|l| l.starts_with("data: ") && !l.contains("[DONE]")) {
+        let ev: Value = serde_json::from_str(&line[6..]).unwrap();
+        text.push_str(ev["choices"][0]["text"].as_str().unwrap());
+        last_finish = ev["choices"][0]["finish_reason"].clone();
+    }
+    assert_eq!(text, want, "streamed text must equal the non-streamed text");
+    assert_eq!(last_finish, "length");
+}
+
+#[test]
+fn stop_sequences_truncate_output() {
+    let a = start(None, 8);
+    let full = http(
+        a,
+        "POST",
+        "/v1/completions",
+        None,
+        Some(&json!({"prompt": "the", "max_tokens": 20, "temperature": 0})),
+    );
+    let text = serde_json::from_str::<Value>(&full.body).unwrap()["choices"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let chars: Vec<char> = text.chars().collect();
+    assert!(chars.len() > 6);
+    let stop: String = chars[3..5].iter().collect();
+    let r = http(
+        a,
+        "POST",
+        "/v1/completions",
+        None,
+        Some(&json!({"prompt": "the", "max_tokens": 20, "temperature": 0, "stop": [stop.clone()]})),
+    );
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    let cut = v["choices"][0]["text"].as_str().unwrap();
+    assert!(!cut.contains(&stop));
+    assert!(text.starts_with(cut) && cut.len() < text.len());
+    assert_eq!(v["choices"][0]["finish_reason"], "stop");
+}
+
+#[test]
+fn api_key_is_enforced_but_health_stays_open() {
+    let a = start(Some("s3cret-key"), 8);
+    assert_eq!(http(a, "GET", "/health", None, None).status, 200);
+    let b = json!({"prompt": "x", "max_tokens": 1});
+    assert_eq!(http(a, "POST", "/v1/completions", None, Some(&b)).status, 401);
+    assert_eq!(http(a, "POST", "/v1/completions", Some("wrong"), Some(&b)).status, 401);
+    assert_eq!(http(a, "POST", "/v1/completions", Some("s3cret-ke"), Some(&b)).status, 401);
+    assert_eq!(http(a, "POST", "/v1/completions", Some("s3cret-key"), Some(&b)).status, 200);
+    assert_eq!(http(a, "GET", "/v1/models", None, None).status, 401);
+}
+
+#[test]
+fn invalid_requests_are_rejected_with_json_errors() {
+    let a = start(None, 8);
+    let cases: Vec<(Value, &str)> = vec![
+        (json!({}), "prompt"),
+        (json!({"prompt": 5}), "prompt"),
+        (json!({"prompt": "x", "temperature": -1}), "temperature"),
+        (json!({"prompt": "x", "temperature": 99}), "temperature"),
+        (json!({"prompt": "x", "top_p": 0}), "top_p"),
+        (json!({"prompt": "x", "max_tokens": 0}), "max_tokens"),
+        (json!({"prompt": "x", "max_tokens": "many"}), "max_tokens"),
+        (json!({"prompt": "x", "stop": ["a", "b", "c", "d", "e"]}), "stop"),
+        (json!({"prompt": "x", "stop": [""]}), "stop"),
+        (json!([1, 2, 3]), "object"),
+    ];
+    for (body, needle) in cases {
+        let r = http(a, "POST", "/v1/completions", None, Some(&body));
+        assert_eq!(r.status, 400, "{body}: {}", r.body);
+        let v: Value = serde_json::from_str(&r.body).unwrap();
+        assert!(v["error"]["message"].as_str().unwrap().contains(needle), "{body}: {}", r.body);
+    }
+    let r = raw(a, b"POST /v1/completions HTTP/1.1\r\nContent-Length: 8\r\n\r\nnot json");
+    assert_eq!(r.status, 400);
+}
+
+#[test]
+fn max_tokens_is_capped_and_overlong_prompts_error() {
+    let a = start(None, 8);
+    let r = http(
+        a,
+        "POST",
+        "/v1/completions",
+        None,
+        Some(&json!({"prompt": "the", "max_tokens": 100000, "temperature": 0})),
+    );
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert!(v["usage"]["completion_tokens"].as_u64().unwrap() <= 32, "server cap is 32");
+    // n_ctx is 128 and the body limit is 4096 bytes: a long prompt must fail cleanly
+    let long = "the ".repeat(900);
+    let r = http(a, "POST", "/v1/completions", None, Some(&json!({"prompt": long, "max_tokens": 4})));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("context window"));
+}
+
+#[test]
+fn hostile_http_is_handled() {
+    let a = start(None, 8);
+    // oversized body
+    let big = "x".repeat(10_000);
+    let req = format!("POST /v1/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{big}", big.len());
+    assert_eq!(raw(a, req.as_bytes()).status, 413);
+    // oversized headers
+    let hdr = format!("GET /health HTTP/1.1\r\nX-Junk: {}\r\n\r\n", "a".repeat(40_000));
+    assert_eq!(raw(a, hdr.as_bytes()).status, 431);
+    // chunked bodies are refused rather than mis-parsed (request-smuggling guard)
+    let r = raw(a, b"POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    assert_eq!(r.status, 501);
+    // garbage request line, bad content-length, body shorter than declared
+    assert_eq!(raw(a, b"HELLO\r\n\r\n").status, 400);
+    assert_eq!(raw(a, b"POST /v1/completions HTTP/1.1\r\nContent-Length: abc\r\n\r\n").status, 400);
+    // the client then stalls: the total deadline answers 408 instead of waiting forever
+    assert_eq!(raw(a, b"POST /v1/completions HTTP/1.1\r\nContent-Length: 50\r\n\r\n{}").status, 408);
+    // server still healthy afterwards
+    assert_eq!(http(a, "GET", "/health", None, None).status, 200);
+}
+
+#[test]
+fn concurrent_requests_all_succeed() {
+    let a = start(None, 16);
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            std::thread::spawn(move || {
+                let b = json!({"prompt": "the thing", "max_tokens": 6, "temperature": 0, "seed": i});
+                http(a, "POST", "/v1/completions", None, Some(&b)).status
+            })
+        })
+        .collect();
+    for h in handles {
+        assert_eq!(h.join().unwrap(), 200);
+    }
+}
+
+#[test]
+fn connection_cap_returns_503_instead_of_queueing_forever() {
+    let a = start(None, 1);
+    // Occupy the only slot with a connection that sends nothing (the read timeout is 10 s).
+    let _hold = TcpStream::connect(a).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let r = http(a, "GET", "/health", None, None);
+    assert_eq!(r.status, 503);
+}
+
+#[test]
+fn slow_loris_clients_are_cut_off_by_the_total_deadline() {
+    let a = start(None, 8);
+    let mut s = TcpStream::connect(a).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // Trickle one byte at a time, each well inside any per-read timeout, never finishing the headers.
+    let started = std::time::Instant::now();
+    for b in b"GET /health HTTP/1.1\r\nX-Slow: " {
+        if s.write_all(&[*b]).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    let mut buf = String::new();
+    let _ = s.read_to_string(&mut buf);
+    assert!(buf.starts_with("HTTP/1.1 408"), "expected 408, got {buf:?}");
+    assert!(started.elapsed() < Duration::from_secs(5), "must not wait for the trickle to finish");
+}

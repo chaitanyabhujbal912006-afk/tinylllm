@@ -1,0 +1,81 @@
+// Ground-truth logits from llama.cpp, used to verify tinyllm.
+//
+// Build (from a llama.cpp checkout that has been built into ./build):
+//   g++ -O1 -std=c++17 -Wno-deprecated-declarations -I include -I ggml/include \
+//       llamacpp_logits.cpp -L build/bin -lllama -lggml -lggml-base -lggml-cpu \
+//       -Wl,-rpath,$PWD/build/bin -o llamacpp_logits
+//
+// Usage: llamacpp_logits <model.gguf> <comma-separated token ids> <out.json> [n_threads]
+// Writes {"tokens": [...], "n_vocab": N, "logits": [[...], ...]} with one row per input token.
+#include "llama.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <sstream>
+#include <string>
+#include <vector>
+
+int main(int argc, char ** argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s model.gguf ids_csv out.json [n_threads]\n", argv[0]);
+        return 2;
+    }
+    std::vector<llama_token> ids;
+    {
+        std::stringstream ss(argv[2]);
+        std::string item;
+        while (std::getline(ss, item, ',')) ids.push_back((llama_token) std::atoi(item.c_str()));
+    }
+    const int n_threads = argc > 4 ? std::atoi(argv[4]) : 1;
+
+    llama_backend_init();
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model * model = llama_model_load_from_file(argv[1], mp);
+    if (!model) { fprintf(stderr, "failed to load model\n"); return 1; }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 256;
+    cp.n_batch = 256;
+    cp.n_ubatch = 256;
+    cp.n_threads = n_threads;
+    cp.n_threads_batch = n_threads;
+    cp.type_k = GGML_TYPE_F32;  // keep the KV cache in f32 so it matches tinyllm
+    cp.type_v = GGML_TYPE_F32;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    llama_context * ctx = llama_init_from_model(model, cp);
+    if (!ctx) { fprintf(stderr, "failed to create context\n"); return 1; }
+
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+
+    llama_batch batch = llama_batch_init((int) ids.size(), 0, 1);
+    batch.n_tokens = (int) ids.size();
+    for (int i = 0; i < batch.n_tokens; i++) {
+        batch.token[i] = ids[i];
+        batch.pos[i] = i;
+        batch.n_seq_id[i] = 1;
+        batch.seq_id[i][0] = 0;
+        batch.logits[i] = 1;
+    }
+    if (llama_decode(ctx, batch) != 0) { fprintf(stderr, "llama_decode failed\n"); return 1; }
+
+    FILE * f = fopen(argv[3], "w");
+    fprintf(f, "{\"tokens\": [");
+    for (size_t i = 0; i < ids.size(); i++) fprintf(f, "%s%d", i ? ", " : "", ids[i]);
+    fprintf(f, "], \"n_vocab\": %d, \"logits\": [", n_vocab);
+    for (size_t i = 0; i < ids.size(); i++) {
+        const float * lg = llama_get_logits_ith(ctx, (int) i);
+        fprintf(f, "%s[", i ? ", " : "");
+        for (int v = 0; v < n_vocab; v++) fprintf(f, "%s%.9g", v ? ", " : "", lg[v]);
+        fprintf(f, "]");
+    }
+    fprintf(f, "]}\n");
+    fclose(f);
+
+    llama_batch_free(batch);
+    llama_free(ctx);
+    llama_model_free(model);
+    llama_backend_free();
+    return 0;
+}
