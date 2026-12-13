@@ -11,7 +11,7 @@ use crate::sampler::{Sampler, SamplerParams};
 use crate::tokenizer::Tokenizer;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -135,6 +135,23 @@ fn write_json(s: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<(
     s.flush()
 }
 
+fn graceful_close(stream: &mut TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buf = [0u8; 4096];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(1))));
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => continue,
+        }
+    }
+}
+
 fn read_request(stream: &mut TcpStream, max_body: usize, timeout: Duration) -> Result<Request, HttpError> {
     let deadline = Instant::now() + timeout;
     // Each read may only wait for what is left of the overall deadline.
@@ -242,6 +259,7 @@ fn handle(stream: &mut TcpStream, state: &AppState) {
         Ok(r) => r,
         Err(e) => {
             let _ = write_json(stream, e.status, &error_body(&e.msg, "invalid_request_error"));
+            graceful_close(stream);
             return;
         }
     };
