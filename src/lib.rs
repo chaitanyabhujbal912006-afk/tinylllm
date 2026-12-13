@@ -5,10 +5,12 @@
 //! ties them together and [`server`] exposes an OpenAI-compatible HTTP API.
 
 pub mod error;
+pub mod generate;
 pub mod gguf;
 pub mod model;
 pub mod ops;
 pub mod quant;
+pub mod sampler;
 pub mod tokenizer;
 
 pub use error::{Error, Result};
