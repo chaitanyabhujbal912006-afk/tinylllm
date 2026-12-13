@@ -5,5 +5,6 @@
 //! ties them together and [`server`] exposes an OpenAI-compatible HTTP API.
 
 pub mod error;
+pub mod gguf;
 
 pub use error::{Error, Result};
