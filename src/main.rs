@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tinyllm::error::{Error, Result};
-use tinyllm::generate::{generate, GenOptions};
+use tinyllm::generate::{generate, run as greedy_run, GenOptions};
 use tinyllm::model::{Model, Session};
 use tinyllm::sampler::{argmax, Sampler, SamplerParams};
 use tinyllm::server::{serve, AppState, ServerOptions};
@@ -23,6 +23,7 @@ USAGE:
                            [--no-bos] [--no-special] [--stats]
   tinyllm tokenize <model.gguf> -p <text> [--no-bos] [--no-special]
   tinyllm logits <model.gguf> (--ids 1,2,3 | -p <text>) [--all] [--ctx N]
+  tinyllm greedy <model.gguf> (--ids 1,2,3 | -p <text>) [-n 64] [--ctx N] [--threads N]
   tinyllm bench <model.gguf> [--pp 64] [--tg 64] [--reps 3] [--threads N] [--json]
   tinyllm serve <model.gguf> [--addr 127.0.0.1:8080] [--api-key KEY] [--ctx N]
                              [--max-tokens N] [--model-name NAME] [--threads N]
@@ -221,6 +222,28 @@ fn cmd_logits(args: &Args) -> Result<()> {
     Ok(())
 }
 
+fn cmd_greedy(args: &Args) -> Result<()> {
+    init_threads(args)?;
+    let (model, tok) = load(args)?;
+    let ids: Vec<u32> = if let Some(s) = args.get(&["--ids"]) {
+        s.split(',')
+            .map(|x| x.trim().parse::<u32>().map_err(|_| Error::Invalid(format!("bad token id '{x}'"))))
+            .collect::<Result<_>>()?
+    } else if let Some(p) = args.get(&["-p", "--prompt"]) {
+        tok.encode(p, true, true)
+    } else {
+        return Err(Error::Invalid("give --ids or -p".into()));
+    };
+    let n: usize = args.num(&["-n"], 64)?;
+    let n_ctx: usize = args.num(&["--ctx"], 2048)?.min(model.cfg.ctx_len).max(ids.len() + n);
+    let mut session = Session::new(&model, n_ctx)?;
+    let mut sampler = Sampler::new(SamplerParams { temperature: 0.0, ..Default::default() });
+    let opts = GenOptions { max_new_tokens: n, add_bos: false, parse_special: false, stop_at_eos: false };
+    let stats = greedy_run(&mut session, &tok, &ids, &opts, &mut sampler, &mut |_| true)?;
+    println!("{}", serde_json::json!({"prompt": ids, "generated": stats.generated_ids}));
+    Ok(())
+}
+
 fn cmd_bench(args: &Args) -> Result<()> {
     init_threads(args)?;
     let path = args.model_path()?;
@@ -297,6 +320,7 @@ fn run() -> Result<()> {
         Some("gen") => cmd_gen(&args),
         Some("tokenize") => cmd_tokenize(&args),
         Some("logits") => cmd_logits(&args),
+        Some("greedy") => cmd_greedy(&args),
         Some("bench") => cmd_bench(&args),
         Some("serve") => cmd_serve(&args),
         _ => {

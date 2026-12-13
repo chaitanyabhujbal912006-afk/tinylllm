@@ -5,10 +5,12 @@
 //       llamacpp_logits.cpp -L build/bin -lllama -lggml -lggml-base -lggml-cpu \
 //       -Wl,-rpath,$PWD/build/bin -o llamacpp_logits
 //
-// Usage: llamacpp_logits <model.gguf> <comma-separated token ids> <out.json> [n_threads]
-// Writes {"tokens": [...], "n_vocab": N, "logits": [[...], ...]} with one row per input token.
+// Usage: llamacpp_logits <model.gguf> <comma-separated token ids> <out.json> [n_threads] [n_ctx] [last]
+// Writes {"tokens": [...], "n_vocab": N, "logits": [[...], ...]} with one row per input token,
+// or only the final token's row when the last argument is "last" (for very long prompts).
 #include "llama.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -27,6 +29,8 @@ int main(int argc, char ** argv) {
         while (std::getline(ss, item, ',')) ids.push_back((llama_token) std::atoi(item.c_str()));
     }
     const int n_threads = argc > 4 ? std::atoi(argv[4]) : 1;
+    const int n_ctx = argc > 5 ? std::atoi(argv[5]) : 256;
+    const bool last_only = argc > 6 && std::string(argv[6]) == "last";
 
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
@@ -35,8 +39,8 @@ int main(int argc, char ** argv) {
     if (!model) { fprintf(stderr, "failed to load model\n"); return 1; }
 
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = 256;
-    cp.n_batch = 256;
+    cp.n_ctx = (uint32_t) std::max(n_ctx, (int) ids.size());
+    cp.n_batch = cp.n_ctx;
     cp.n_ubatch = 256;
     cp.n_threads = n_threads;
     cp.n_threads_batch = n_threads;
@@ -64,9 +68,11 @@ int main(int argc, char ** argv) {
     fprintf(f, "{\"tokens\": [");
     for (size_t i = 0; i < ids.size(); i++) fprintf(f, "%s%d", i ? ", " : "", ids[i]);
     fprintf(f, "], \"n_vocab\": %d, \"logits\": [", n_vocab);
-    for (size_t i = 0; i < ids.size(); i++) {
+    bool first_row = true;
+    for (size_t i = last_only ? ids.size() - 1 : 0; i < ids.size(); i++) {
         const float * lg = llama_get_logits_ith(ctx, (int) i);
-        fprintf(f, "%s[", i ? ", " : "");
+        fprintf(f, "%s[", first_row ? "" : ", ");
+        first_row = false;
         for (int v = 0; v < n_vocab; v++) fprintf(f, "%s%.9g", v ? ", " : "", lg[v]);
         fprintf(f, "]");
     }
