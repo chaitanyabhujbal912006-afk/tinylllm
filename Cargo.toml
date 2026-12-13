@@ -1,0 +1,31 @@
+[package]
+name = "tinyllm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "A from-scratch LLM inference engine in Rust: GGUF loader, SPM tokenizer, quantized SIMD kernels, sampling, and an OpenAI-compatible server."
+readme = "README.md"
+keywords = ["llm", "inference", "gguf", "transformer", "quantization"]
+categories = ["science", "command-line-utilities"]
+
+[lib]
+name = "tinyllm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tinyllm"
+path = "src/main.rs"
+
+[dependencies]
+memmap2 = "0.9"
+rayon = "1"
+serde_json = "1"
+
+[dev-dependencies]
+half = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
