@@ -6,6 +6,7 @@
 
 pub mod error;
 pub mod gguf;
+pub mod ops;
 pub mod quant;
 
 pub use error::{Error, Result};
