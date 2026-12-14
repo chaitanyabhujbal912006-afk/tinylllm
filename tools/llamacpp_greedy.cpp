@@ -2,10 +2,11 @@
 //
 // Build: like llamacpp_logits.cpp (see tools/verify_against_llamacpp.ps1).
 //
-// Usage: llamacpp_greedy <model.gguf> <comma-separated prompt ids> <n_new> <out.json> [n_threads] [n_ctx]
+// Usage: llamacpp_greedy <model.gguf> <comma-separated prompt ids> <n_new> <out.json> [n_threads] [n_ctx] [step]
 // Writes {"prompt": [...], "generated": [...]} with exactly n_new generated token ids.
 // Argmax ties resolve to the first (smallest) id, matching tinyllm's sampler; EOS is not
 // treated specially, so both engines run the identical protocol for comparison.
+// "step" feeds the prompt token-by-token (single-token decode path) instead of one batch.
 #include "llama.h"
 
 #include <algorithm>
@@ -37,6 +38,7 @@ int main(int argc, char ** argv) {
     const int n_new = std::atoi(argv[3]);
     const int n_threads = argc > 5 ? std::atoi(argv[5]) : 1;
     const int n_ctx = argc > 6 ? std::atoi(argv[6]) : 4096;
+    const bool step_prompt = argc > 7 && std::string(argv[7]) == "step";
 
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
@@ -59,17 +61,32 @@ int main(int argc, char ** argv) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int n_vocab = llama_vocab_n_tokens(vocab);
 
-    llama_batch batch = llama_batch_init((int) ids.size(), 0, 1);
-    batch.n_tokens = (int) ids.size();
-    for (int i = 0; i < batch.n_tokens; i++) {
-        batch.token[i] = ids[i];
-        batch.pos[i] = i;
-        batch.n_seq_id[i] = 1;
-        batch.seq_id[i][0] = 0;
-        batch.logits[i] = (i == batch.n_tokens - 1) ? 1 : 0;
+    if (step_prompt) {
+        for (size_t i = 0; i < ids.size(); i++) {
+            llama_batch b1 = llama_batch_init(1, 0, 1);
+            b1.n_tokens = 1;
+            b1.token[0] = ids[i];
+            b1.pos[0] = (int32_t) i;
+            b1.n_seq_id[0] = 1;
+            b1.seq_id[0][0] = 0;
+            b1.logits[0] = (i + 1 == ids.size()) ? 1 : 0;
+            int rc = llama_decode(ctx, b1);
+            llama_batch_free(b1);
+            if (rc != 0) { fprintf(stderr, "step prompt decode failed at %zu\n", i); return 1; }
+        }
+    } else {
+        llama_batch batch = llama_batch_init((int) ids.size(), 0, 1);
+        batch.n_tokens = (int) ids.size();
+        for (int i = 0; i < batch.n_tokens; i++) {
+            batch.token[i] = ids[i];
+            batch.pos[i] = i;
+            batch.n_seq_id[i] = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i] = (i == batch.n_tokens - 1) ? 1 : 0;
+        }
+        if (llama_decode(ctx, batch) != 0) { fprintf(stderr, "prompt decode failed\n"); return 1; }
+        llama_batch_free(batch);
     }
-    if (llama_decode(ctx, batch) != 0) { fprintf(stderr, "prompt decode failed\n"); return 1; }
-    llama_batch_free(batch);
 
     std::vector<llama_token> generated;
     int pos = (int) ids.size();

@@ -19,15 +19,17 @@ QUANT = {Q.Q8_0, Q.Q4_0}
 
 
 def q8_roundtrip(x):
-    """Quantize to Q8_0 blocks (f16 scale) and back, exactly like ggml's reference quantizer."""
+    """Quantize to Q8_0 blocks (f16 scale) and back, replicating ggml's runtime
+    AVX2 quantizer (id = 127/amax, round-ties-even), which is what llama.cpp
+    uses at inference time; the scalar reference quantizer (id = 1/(amax/127),
+    half-away) differs in the last ulp and flips bytes on outlier blocks."""
     shp = x.shape
     b = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, 32)
     amax = np.abs(b).max(axis=1, keepdims=True)
     d = (amax / np.float32(127.0)).astype(np.float32)
-    inv = np.where(d != 0, np.float32(1.0) / np.where(d != 0, d, 1), 0).astype(np.float32)
-    v = b * inv
-    q = np.sign(v) * np.floor(np.abs(v) + np.float32(0.5))  # round half away from zero (C roundf)
     d16 = d.astype(np.float16).astype(np.float32)
+    inv = np.where(amax != 0, np.float32(127.0) / np.where(amax != 0, amax, 1), np.float32(0)).astype(np.float32)
+    q = np.rint(b * inv)
     return (q * d16).astype(np.float32).reshape(shp)
 
 

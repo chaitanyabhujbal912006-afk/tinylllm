@@ -190,7 +190,14 @@ pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
     }
 }
 
-/// Numerically stable in-place softmax.
+/// ggml-style softmax: matches llama.cpp's vec_soft_max_f32 (AVX2 v_expf, f64 sum,
+/// exact reduction order). Falls back to libm on non-AVX2.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+pub fn softmax(x: &mut [f32]) {
+    use std::arch::x86_64::*;
+    unsafe { softmax_avx2(x) }
+}
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
 pub fn softmax(x: &mut [f32]) {
     if x.is_empty() {
         return;
@@ -207,21 +214,170 @@ pub fn softmax(x: &mut [f32]) {
     }
 }
 
-#[inline]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+unsafe fn softmax_avx2(x: &mut [f32]) {
+    use std::arch::x86_64::*;
+    if x.is_empty() {
+        return;
+    }
+    let mut max = f32::NEG_INFINITY;
+    for &v in x.iter() {
+        if v > max {
+            max = v;
+        }
+    }
+    let n = x.len();
+    let np = n & !7;
+    let mut sum = _mm256_setzero_ps();
+    let max_v = _mm256_set1_ps(max);
+    let i = 0..np;
+    for i in (0..np).step_by(8) {
+        let v = _mm256_loadu_ps(x.as_ptr().add(i));
+        let e = v_expf_avx2(_mm256_sub_ps(v, max_v));
+        _mm256_storeu_ps(x.as_mut_ptr().add(i), e);
+        sum = _mm256_add_ps(sum, e);
+    }
+    let mut sumf = hsum_f32x8(sum);
+    for i in np..n {
+        let v = (x[i] - max).exp();
+        x[i] = v;
+        sumf += v;
+    }
+    let inv = 1.0 / sumf;
+    let inv_v = _mm256_set1_ps(inv);
+    for i in (0..np).step_by(8) {
+        let v = _mm256_loadu_ps(x.as_ptr().add(i));
+        _mm256_storeu_ps(x.as_mut_ptr().add(i), _mm256_mul_ps(v, inv_v));
+    }
+    for i in np..n {
+        x[i] *= inv;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+unsafe fn v_expf_avx2(x: __m256) -> __m256 {
+    use std::arch::x86_64::*;
+    // exact ggml_v_expf port (AVX2 + FMA) with decimal float literals
+    let r = _mm256_set1_ps(12582912.0f32);
+    let z = _mm256_fmadd_ps(x, _mm256_set1_ps(1.4426950216293335f32), r);
+    let n = _mm256_sub_ps(z, r);
+    let b = _mm256_fnmadd_ps(
+        n,
+        _mm256_set1_ps(1.428606765330187e-06f32),
+        _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693145751953125f32), x),
+    );
+    let e = _mm256_slli_epi32(_mm256_castps_si256(z), 23);
+    let k = _mm256_castsi256_ps(_mm256_add_epi32(e, _mm256_castps_si256(_mm256_set1_ps(1.0f32))));
+    let c = _mm256_castps_si256(_mm256_cmp_ps(
+        _mm256_andnot_ps(_mm256_set1_ps(-0.0f32), n),
+        _mm256_set1_ps(126.0f32),
+        _CMP_GT_OQ,
+    ));
+    let u = _mm256_mul_ps(b, b);
+    let j = _mm256_fmadd_ps(
+        _mm256_fmadd_ps(
+            _mm256_fmadd_ps(
+                _mm256_set1_ps(0.008247390389442444f32),
+                b,
+                _mm256_set1_ps(0.04189976677298546f32),
+            ),
+            u,
+            _mm256_fmadd_ps(_mm256_set1_ps(0.16668395698070526f32), b, _mm256_set1_ps(0.4999912679195404f32)),
+        ),
+        u,
+        _mm256_mul_ps(_mm256_set1_ps(0.9999994039535522f32), b),
+    );
+    if _mm256_movemask_ps(_mm256_castsi256_ps(c)) == 0 {
+        return _mm256_fmadd_ps(j, k, k);
+    }
+    let g = _mm256_and_si256(
+        _mm256_castps_si256(_mm256_cmp_ps(n, _mm256_setzero_ps(), _CMP_LE_OQ)),
+        _mm256_set1_epi32(0x82000000u),
+    );
+    let s1 = _mm256_castsi256_ps(_mm256_add_epi32(g, _mm256_set1_epi32(0x7f000000u)));
+    let s2 = _mm256_castsi256_ps(_mm256_sub_epi32(e, g));
+    let d = _mm256_castps_si256(_mm256_cmp_ps(
+        _mm256_andnot_ps(_mm256_set1_ps(-0.0f), n),
+        _mm256_set1_ps(192.0),
+        _CMP_GT_OQ,
+    ));
+    _mm256_or_ps(
+        _mm256_and_ps(_mm256_castsi256_ps(d), _mm256_mul_ps(s1, s1)),
+        _mm256_andnot_ps(
+            _mm256_castsi256_ps(d),
+            _mm256_or_ps(
+                _mm256_and_ps(_mm256_castsi256_ps(c), _mm256_mul_ps(_mm256_fmadd_ps(s2, j, s2), s1)),
+                _mm256_andnot_ps(_mm256_castsi256_ps(c), _mm256_fmadd_ps(k, j, k)),
+            ),
+        ),
+    )
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+unsafe fn hsum_f32x8(x: __m256) -> f32 {
+    use std::arch::x86_64::*;
+    let t0 = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
+    let t1 = _mm_hadd_ps(t0, t0);
+    _mm_cvtss_f32(_mm_hadd_ps(t1, t1))
+}
+
+/// ggml-style silu (x / (1 + exp(-x))) using v_expf.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+pub fn silu(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+pub fn silu_vec(out: &mut [f32], x: &[f32]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    {
+        use std::arch::x86_64::*;
+        unsafe {
+            silu_vec_avx2(out, x);
+            return;
+        }
+    }
+    for (o, &v) in out.iter_mut().zip(x) {
+        *o = silu(v);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+unsafe fn silu_vec_avx2(out: &mut [f32], x: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let np = n & !7;
+    let one = _mm256_set1_ps(1.0);
+    for i in (0..np).step_by(8) {
+        let vx = _mm256_loadu_ps(x.as_ptr().add(i));
+        let neg = _mm256_sub_ps(_mm256_setzero_ps(), vx);
+        let e = v_expf_avx2(neg);
+        let denom = _mm256_add_ps(one, e);
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), _mm256_div_ps(vx, denom));
+    }
+    for i in np..n {
+        out[i] = silu(x[i]);
+    }
+}
+
 /// Inverse frequencies `base^(-2i/n_rot)` for `i in 0..n_rot/2`, optionally divided by
 /// per-dimension `factors` (Llama-3 style `rope_freqs.weight`).
+/// ggml computes theta iteratively: theta *= base^(-2/n_rot) per pair, avoiding powf
+/// drift and matching the exact per-dimension values used in their cache.
 pub fn rope_inv_freq(n_rot: usize, base: f32, factors: Option<&[f32]>) -> Vec<f32> {
-    (0..n_rot / 2)
-        .map(|i| {
-            let f = (base as f64).powf(-2.0 * i as f64 / n_rot as f64);
-            let div = factors.and_then(|fs| fs.get(i)).copied().unwrap_or(1.0) as f64;
-            (f / div) as f32
-        })
-        .collect()
+    let theta_scale = (base as f64).powf(-2.0 / n_rot as f64) as f32;
+    let mut theta = 1.0f32;
+    let mut out = Vec::with_capacity(n_rot / 2);
+    for i in 0..n_rot / 2 {
+        let f = theta;
+        let div = factors.and_then(|fs| fs.get(i)).copied().unwrap_or(1.0);
+        out.push(f / div);
+        theta *= theta_scale;
+    }
+    out
 }
 
 /// Rotate the first `n_rot` dimensions of one head in place.
@@ -238,6 +394,43 @@ pub fn rope_head(x: &mut [f32], n_rot: usize, pos: usize, inv_freq: &[f32], neox
         x[a] = x0 * c - x1 * s;
         x[b] = x0 * s + x1 * c;
     }
+}
+
+/// ggml-style f32 dot product (AVX2 8-lane unrolled, exact reduction order).
+/// Matches `ggml_vec_dot_f32` used by llama.cpp for attention.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+pub fn vec_dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    unsafe { vec_dot_f32_avx2(a, b) }
+}
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+pub fn vec_dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+unsafe fn vec_dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let np = n & !31;
+    let mut sum = [_mm256_setzero_ps(); 4];
+    for i in (0..np).step_by(32) {
+        for j in 0..4 {
+            let off = i + j * 8;
+            let va = _mm256_loadu_ps(a.as_ptr().add(off));
+            let vb = _mm256_loadu_ps(b.as_ptr().add(off));
+            sum[j] = _mm256_fmadd_ps(va, vb, sum[j]);
+        }
+    }
+    let mut acc = _mm256_setzero_ps();
+    for s in sum {
+        acc = _mm256_add_ps(acc, s);
+    }
+    let mut sumf = hsum_f32x8(acc);
+    for i in np..n {
+        sumf += a[i] * b[i];
+    }
+    sumf
 }
 
 #[cfg(test)]

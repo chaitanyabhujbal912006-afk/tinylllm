@@ -123,9 +123,25 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], n: usize, out: &mut [f32]) {
 
 /// Quantize `x` (length multiple of 32) into `Q8_0` blocks. `out` must hold
 /// `x.len() / 32 * 34` bytes.
+///
+/// On x86_64 with AVX2 this replicates ggml's runtime `quantize_row_q8_0`
+/// (`id = 127 / amax`, round-to-nearest-even); elsewhere it replicates ggml's
+/// scalar reference (`id = 1 / (amax / 127)`, round-half-away-from-zero). The
+/// two differ in the last ulp of `id` and at exact .5 products, which flips
+/// quantized bytes; with outlier activations those flips move logits by
+/// ~0.1 on real models, so matching the runtime semantics matters.
 pub fn quantize_q8_0(x: &[f32], out: &mut [u8]) {
     debug_assert_eq!(x.len() % QK, 0);
     debug_assert!(out.len() >= x.len() / QK * Q8_0_BYTES);
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        quantize_q8_0_ggml_avx2(x, out);
+        return;
+    }
+    quantize_q8_0_ref(x, out);
+}
+
+fn quantize_q8_0_ref(x: &[f32], out: &mut [u8]) {
     for (i, blk) in x.chunks_exact(QK).enumerate() {
         let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
         let d = amax / 127.0;
@@ -134,6 +150,32 @@ pub fn quantize_q8_0(x: &[f32], out: &mut [u8]) {
         o[..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
         for (j, v) in blk.iter().enumerate() {
             o[2 + j] = (v * id).round() as i8 as u8;
+        }
+    }
+}
+
+fn round_ties_even(v: f32) -> f32 {
+    let f = v.floor();
+    let d = v - f;
+    if d < 0.5 {
+        f
+    } else if d > 0.5 {
+        f + 1.0
+    } else if (f as i64) % 2 == 0 {
+        f
+    } else {
+        f + 1.0
+    }
+}
+
+fn quantize_q8_0_ggml_avx2(x: &[f32], out: &mut [u8]) {
+    for (i, blk) in x.chunks_exact(QK).enumerate() {
+        let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
+        let o = &mut out[i * Q8_0_BYTES..(i + 1) * Q8_0_BYTES];
+        o[..2].copy_from_slice(&f32_to_f16(amax / 127.0).to_le_bytes());
+        for (j, v) in blk.iter().enumerate() {
+            o[2 + j] = round_ties_even(v * id) as i8 as u8;
         }
     }
 }
@@ -599,6 +641,50 @@ mod tests {
         let mut x2 = f32_to_f16(1.0).to_le_bytes().to_vec();
         x2.extend([0x81u8; 32]); // -127
         assert_eq!(dot_q8_0_q8_0(&w, &x2, 1), 128.0 * 127.0 * 32.0);
+    }
+
+    #[test]
+    fn round_ties_even_matches_hardware_rounding() {
+        for (v, want) in [
+            (0.5f32, 0.0f32),
+            (1.5, 2.0),
+            (2.5, 2.0),
+            (3.5, 4.0),
+            (-0.5, 0.0),
+            (-1.5, -2.0),
+            (-2.5, -2.0),
+            (126.5, 126.0),
+            (127.5, 128.0),
+            (2.4, 2.0),
+            (2.6, 3.0),
+            (-2.6, -3.0),
+        ] {
+            assert_eq!(round_ties_even(v), want, "round_ties_even({v})");
+        }
+    }
+
+    #[test]
+    fn ggml_avx2_quantizer_semantics_differ_from_ref_at_ties() {
+        // amax = 127 makes both id formulas exactly 1.0, isolating the rounding
+        // mode: ggml's AVX2 quantizer rounds ties to even, the scalar reference
+        // rounds half away from zero. On real models the resulting byte flips
+        // were amplified by outlier activations into ~0.1 logit errors.
+        let mut x = vec![0f32; 32];
+        x[0] = 127.0;
+        x[1] = 2.5;
+        x[2] = 3.5;
+        x[3] = -2.5;
+        x[4] = -3.5;
+        let mut q_ref = vec![0u8; Q8_0_BYTES];
+        let mut q_avx = vec![0u8; Q8_0_BYTES];
+        quantize_q8_0_ref(&x, &mut q_ref);
+        quantize_q8_0_ggml_avx2(&x, &mut q_avx);
+        let b = |q: &[u8], j: usize| q[2 + j] as i8;
+        assert_eq!((b(&q_ref, 1), b(&q_ref, 2), b(&q_ref, 3), b(&q_ref, 4)), (3, 4, -3, -4));
+        assert_eq!((b(&q_avx, 1), b(&q_avx, 2), b(&q_avx, 3), b(&q_avx, 4)), (2, 4, -2, -4));
+        assert_eq!(b(&q_ref, 0), 127);
+        assert_eq!(b(&q_avx, 0), 127);
+        assert_eq!(&q_ref[..2], &q_avx[..2], "scale bytes must agree");
     }
 
     #[test]

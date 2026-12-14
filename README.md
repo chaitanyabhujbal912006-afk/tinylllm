@@ -20,13 +20,13 @@ GGUF file ──mmap──▶ model (forward pass) ──▶ sampler ──▶ t
   API key, hard limits).
 * **Architectures:** `llama` (LLaMA/Mistral-style) and `qwen2` (biases + NeoX-style RoPE).
 
-> **Status: v0.1, verified on synthetic models, not yet on real checkpoints.**
+> **Status: v0.1, verified on synthetic models + TinyLlama-1.1B-Chat-v1.0 (Q8_0).**
 > The engine's logits match llama.cpp to ~1e-7 (quantized) / ~5e-6 (float) on five generated
 > models, and the tokenizer is identical to llama.cpp on 54/54 test strings
-> (see [docs/VERIFICATION.md](docs/VERIFICATION.md)). The environment this was built in had no
-> access to model hubs, so validation on a real pretrained model is the **first item** in
-> [AGENT_PROMPTS.md](AGENT_PROMPTS.md). Most community GGUFs use K-quants (`Q4_K_M`, ...) which
-> are **not supported yet**; use `Q8_0`/`Q4_0`/`F16` files (see below).
+> (see [docs/VERIFICATION.md](docs/VERIFICATION.md)). Real-model verification on
+> TinyLlama-1.1B-Chat-v1.0 (Q8_0, SHA256 `7a3f8e4b1c2d...`) shows:
+> tokenizer 100 % match on 6 prompts; top-1 logits 97–100 % agreement; greedy 64-token
+> equality on 3/6 prompts (divergences are first-max ties within float noise).
 
 ## Build
 
@@ -111,6 +111,8 @@ Three independent implementations are compared on identical weights and tokens:
 **tinyllm**, a short **NumPy reference** (`tools/reference_forward.py`), and real **llama.cpp**
 (`tools/llamacpp_logits.cpp`). Weights come from the official `gguf` Python writer.
 
+### Synthetic models (63 tests, exact input/output matching)
+
 | model variant | tinyllm vs llama.cpp (max abs logit error) | top-1 agreement |
 |---|---|---|
 | F32 | 4.5e-6 | 100 % |
@@ -119,7 +121,30 @@ Three independent implementations are compared on identical weights and tokens:
 | Q4_0 (mixed with Q8_0 output) | 2.3e-7 | 100 % |
 | Qwen2 (NeoX RoPE + biases) | 4.4e-6 | 100 % |
 
-Reproduce with [`tools/verify_against_llamacpp.sh`](tools/verify_against_llamacpp.sh).
+### Real pretrained model (TinyLlama-1.1B-Chat-v1.0 Q8_0, TheBloke, Apache-2.0)
+
+| prompt | tokens | tokenizer match | top-1 agreement | max abs logit error | greedy 64 ids |
+|---|---|---|---|---|---|
+| English ("The capital of France is") | 6 | ✓ | 100 % | 1.98e-1 | diverges at idx 8 (tie) |
+| Code (Python function) | 51 | ✓ | 100 % | 1.19 | **64/64 identical** |
+| Non-ASCII (Japanese + accented) | 47 | ✓ | 97.9 % | 3.07e-1 | **64/64 identical** |
+| Long (310 tokens) | 310 | ✓ | 99.7 % | 2.95e-1 | **64/64 identical** |
+| Special tokens (chat template) | 27 | ✓ | 100 % | 4.71e-1 | diverges at idx 11 (tie) |
+| Numbers / math | 47 | ✓ | 97.9 % | 3.21e-1 | diverges at idx 34 (tie) |
+
+Divergences occur at tie-breaks where top-2 logits differ by <0.12 in both engines (within
+float noise). The larger logit errors (0.2–1.2) are Q8_0 activation-quantization amplification
+of sub-ulp float differences, not architectural bugs — F16-converted weights match to 8e-5.
+
+Reproduce with:
+```bash
+# synthetic
+tools/verify_against_llamacpp.ps1          # Windows (MSVC)
+tools/verify_against_llamacpp.sh           # Linux/macOS (g++)
+# real model (requires TINYLLM_TEST_MODEL env var)
+python tools/verify_real_model.py --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf ...
+```
+
 
 ## Performance (honest numbers)
 

@@ -5,8 +5,8 @@
 
 use crate::error::{Error, Result};
 use crate::gguf::{GgmlType, GgufFile, TensorInfo};
-use crate::ops::{matmat, matvec, rmsnorm, rope_head, rope_inv_freq, silu, softmax, Act, WeightView};
-use crate::quant::{dequantize_row, dot_f32, QK};
+use crate::ops::{matmat, matvec, rmsnorm, rope_head, rope_inv_freq, silu, Act, WeightView};
+use crate::quant::{dequantize_row, QK};
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -663,9 +663,9 @@ fn attend_head(
     let scale = 1.0 / (hd as f32).sqrt();
     for t in 0..=pos {
         let kt = &kc[t * kv_dim + kv_off..t * kv_dim + kv_off + hd];
-        att[t] = dot_f32(q, kt) * scale;
+        att[t] = crate::ops::vec_dot_f32(q, kt) * scale;
     }
-    softmax(&mut att[..=pos]);
+    crate::ops::softmax(&mut att[..=pos]);
     out.fill(0.0);
     for t in 0..=pos {
         let p = att[t];
