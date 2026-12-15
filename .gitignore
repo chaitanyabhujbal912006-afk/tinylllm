@@ -4,6 +4,7 @@ Cargo.lock.bak
 !tests/fixtures/*.gguf
 .env
 *.log
+*.obj
 /models/
 /tmp/
 __pycache__/
