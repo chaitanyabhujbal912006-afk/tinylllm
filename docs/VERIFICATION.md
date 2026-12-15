@@ -92,9 +92,33 @@ Once upon a time in a magical forest there was a girl named Lily. Lily was very 
 * Unit tests: f16 conversion exhaustive over all 65 536 values vs the `half` crate; kernel parity
   (scalar vs AVX2 vs dequantized reference, incl. worst-case saturation); tokenizer; sampler statistics.
 
+### Re-run 2026-12-15 (after the ggml-matching quantizer/ops changes)
+
+Commands (Windows 11, x86-64 AVX2), all exit 0:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --release
+$env:TINYLLM_TEST_MODEL="models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf"
+cargo test --test real_model --release   # gated: 3 passed; logits max_abs_err vs committed top-10 = 4.7e-05
+$env:LLAMACPP_DIR="C:\projects\llama.cpp"  # synthetic harness, tools/verify_against_llamacpp.ps1
+```
+
+Synthetic harness vs llama.cpp (`--atol 1e-4 --rtol 1e-4`): f32 max_abs 6.798e-06,
+f16 4.531e-06, q8_0 2.383e-07, q4_0 2.346e-07, qwen2_f32 5.606e-06; tokenizer 54/54 identical.
+
+Near-boundary check (model ctx=2048): 2044-token prompt (BOS + token 100 repeated 2043 times),
+last-position logits vs llama.cpp at ctx 2048 — no failure in either engine; top-1 agrees
+(token 5440), cosine 0.99979291, max_abs 0.435 (the known Q8_0 amplification gap below).
+
 ## NOT verified (be honest about this)
 
-* Long-context behaviour beyond 2048 (model ctx=2048; 310-token prompt tested, boundary at 2048 not yet).
+* Long-context behaviour beyond 2048: positions >= 2048 (context shift / sliding) are not implemented.
+  Near-boundary behaviour at 2044 tokens is checked (previous section); beyond-boundary is not.
+* TheBloke Q4_0 file (`tinyllama-1.1b-chat-v1.0.Q4_0.gguf`) does not load — measured 2026-12-15:
+  `output.weight` is Q6_K while tinyllm supports F32/F16/Q4_0/Q8_0 only; every other tensor in that
+  file is Q4_0/F32. Q6_K support is an unimplemented gap; Q4_0 kernels are verified on synthetic fixtures.
 * RoPE scaling variants (`rope_freqs.weight` / Llama-3 factors are loaded but untested) and models > 1B parameters.
 * The scalar fallback is tested on x86 only through direct kernel tests; ARM hardware was not available.
 * K-quants, BPE tokenizers, and chat templates are not implemented.
