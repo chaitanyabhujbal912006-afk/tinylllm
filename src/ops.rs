@@ -2,8 +2,9 @@
 
 use crate::gguf::GgmlType;
 use crate::quant::{
-    dequantize_row, dot4_q4_0_q8_0, dot4_q8_0_q8_0, dot_f16_f32, dot_f32_bytes, dot_q4_0_q8_0, dot_q8_0_q8_0,
-    quantize_q8_0, quantize_q8_k, Q8_0_BYTES, Q8_K_BYTES, QK, QK_K,
+    dequantize_row, dot4_q4_0_q8_0, dot4_q8_0_q8_0, dot_f16_f32, dot_f32_bytes, dot_q2_k_q8_k, dot_q3_k_q8_k,
+    dot_q4_0_q8_0, dot_q4_k_q8_k, dot_q5_k_q8_k, dot_q6_k_q8_k, dot_q8_0_q8_0, quantize_q8_0, quantize_q8_k,
+    Q8_0_BYTES, Q8_K_BYTES, QK, QK_K,
 };
 use rayon::prelude::*;
 
@@ -79,12 +80,20 @@ pub fn matvec(out: &mut [f32], w: &WeightView, act: &Act) {
     assert_eq!(out.len(), w.rows, "output length must equal weight rows");
     assert_eq!(act.x.len(), w.cols, "activation length must equal weight cols");
     let quantized = matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q8_0);
+    let k_quant =
+        matches!(w.ty, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K);
+    let k_quant = matches!(
+        w.ty,
+        GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+    );
     assert!(!quantized || act.has_q8, "quantized weights need a 32-aligned activation");
+    assert!(!k_quant || act.has_q8k, "K-quant weights need a 256-aligned Q8_K activation");
     let rb = w.ty.row_bytes(w.cols);
     assert!(w.data.len() >= rb * w.rows, "weight data too short");
     let nb = w.cols / QK;
+    let nb_k = w.cols / QK_K;
 
-    // Compute rows `[r0, r0 + out.len())` into `out`; quantized types use the 4-row kernels.
+    // Compute rows `[r0, r0 + out.len())` into `out`; Q4_0/Q8_0 use the 4-row kernels.
     let block = |r0: usize, out: &mut [f32]| {
         let mut k = 0;
         if quantized {
@@ -102,18 +111,7 @@ pub fn matvec(out: &mut [f32], w: &WeightView, act: &Act) {
         while k < out.len() {
             let r = r0 + k;
             let wr = &w.data[r * rb..(r + 1) * rb];
-            out[k] = match w.ty {
-                GgmlType::F32 => dot_f32_bytes(wr, &act.x),
-                GgmlType::F16 => dot_f16_f32(wr, &act.x),
-                GgmlType::Q8_0 => dot_q8_0_q8_0(wr, &act.q8, nb),
-                GgmlType::Q4_0 => dot_q4_0_q8_0(wr, &act.q8, nb),
-                GgmlType::Q2_K
-                | GgmlType::Q3_K
-                | GgmlType::Q4_K
-                | GgmlType::Q5_K
-                | GgmlType::Q6_K
-                | GgmlType::Q8_K => dot_dequant(w.ty, wr, w.cols, &act.x),
-            };
+            out[k] = dot_single(w.ty, wr, act, nb, nb_k);
             k += 1;
         }
     };
@@ -127,8 +125,7 @@ pub fn matvec(out: &mut [f32], w: &WeightView, act: &Act) {
     }
 }
 
-/// Dot a quantized weight row against `act.x` by dequantizing the row to f32 first.
-/// Used for K-quant weight types (reference path; optimized kernels are a later perf item).
+/// Dot a `Q8_K` weight row against `act.x` by dequantizing first (`Q8_K` is activation-only in ggml).
 fn dot_dequant(ty: GgmlType, wr: &[u8], n: usize, act: &[f32]) -> f32 {
     let mut wf = vec![0.0f32; n];
     dequantize_row(ty, wr, n, &mut wf);
@@ -136,18 +133,18 @@ fn dot_dequant(ty: GgmlType, wr: &[u8], n: usize, act: &[f32]) -> f32 {
 }
 
 #[inline]
-fn dot_single(ty: GgmlType, wr: &[u8], act: &Act, nb: usize) -> f32 {
+fn dot_single(ty: GgmlType, wr: &[u8], act: &Act, nb: usize, nb_k: usize) -> f32 {
     match ty {
         GgmlType::F32 => dot_f32_bytes(wr, &act.x),
         GgmlType::F16 => dot_f16_f32(wr, &act.x),
         GgmlType::Q8_0 => dot_q8_0_q8_0(wr, &act.q8, nb),
         GgmlType::Q4_0 => dot_q4_0_q8_0(wr, &act.q8, nb),
-        GgmlType::Q2_K
-        | GgmlType::Q3_K
-        | GgmlType::Q4_K
-        | GgmlType::Q5_K
-        | GgmlType::Q6_K
-        | GgmlType::Q8_K => dot_dequant(ty, wr, nb * QK, &act.x),
+        GgmlType::Q2_K => dot_q2_k_q8_k(wr, &act.q8k, nb_k),
+        GgmlType::Q3_K => dot_q3_k_q8_k(wr, &act.q8k, nb_k),
+        GgmlType::Q4_K => dot_q4_k_q8_k(wr, &act.q8k, nb_k),
+        GgmlType::Q5_K => dot_q5_k_q8_k(wr, &act.q8k, nb_k),
+        GgmlType::Q6_K => dot_q6_k_q8_k(wr, &act.q8k, nb_k),
+        GgmlType::Q8_K => dot_dequant(ty, wr, nb * QK, &act.x),
     }
 }
 
@@ -163,13 +160,21 @@ pub fn matmat(out: &mut [f32], w: &WeightView, acts: &[Act], scratch: &mut Vec<f
     }
     assert_eq!(out.len(), n * w.rows, "output must hold n * rows values");
     let quantized = matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q8_0);
+    let k_quant =
+        matches!(w.ty, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K);
+    let k_quant = matches!(
+        w.ty,
+        GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+    );
     for a in acts {
         assert_eq!(a.x.len(), w.cols, "activation length must equal weight cols");
         assert!(!quantized || a.has_q8, "quantized weights need a 32-aligned activation");
+        assert!(!k_quant || a.has_q8k, "K-quant weights need a 256-aligned Q8_K activation");
     }
     let rb = w.ty.row_bytes(w.cols);
     assert!(w.data.len() >= rb * w.rows, "weight data too short");
     let nb = w.cols / QK;
+    let nb_k = w.cols / QK_K;
     scratch.clear();
     scratch.resize(w.rows * n, 0.0);
 
@@ -197,7 +202,7 @@ pub fn matmat(out: &mut [f32], w: &WeightView, acts: &[Act], scratch: &mut Vec<f
             let r = r0 + k;
             let wr = &w.data[r * rb..(r + 1) * rb];
             for (t, a) in acts.iter().enumerate() {
-                chunk[k * n + t] = dot_single(w.ty, wr, a, nb);
+                chunk[k * n + t] = dot_single(w.ty, wr, a, nb, nb_k);
             }
             k += 1;
         }

@@ -2,7 +2,10 @@
 //! Vectors are hand-crafted ggml-layout blocks produced by tools/make_k_quant_vectors.py.
 
 use tinyllm::gguf::GgmlType;
-use tinyllm::quant::dequantize_row;
+use tinyllm::quant::{
+    dequantize_row, dot_q2_k_q8_k, dot_q3_k_q8_k, dot_q4_k_q8_k, dot_q5_k_q8_k, dot_q6_k_q8_k, quantize_q8_k,
+    Q8_K_BYTES, QK_K,
+};
 
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/k_quant_vectors.rs"));
 
@@ -46,4 +49,29 @@ fn k_quant_dequant_matches_gguf() {
         "k_quant_dequant_matches_gguf: {} vectors, max_abs={max_abs:.3e} max_rel={max_rel:.3e}",
         K_QUANT_VECTORS.len()
     );
+}
+
+#[test]
+fn k_quant_dot_matches_dequantized_reference() {
+    let n = QK_K;
+    let act: Vec<f32> = (0..n).map(|i| ((i * 37) % 101) as f32 * 0.05 - 2.5).collect();
+    let mut act_q8k = vec![0u8; Q8_K_BYTES];
+    quantize_q8_k(&act, &mut act_q8k);
+    let mut act_deq = vec![0.0f32; n];
+    dequantize_row(GgmlType::Q8_K, &act_q8k, n, &mut act_deq);
+
+    for v in K_QUANT_VECTORS {
+        let ty = ty_from_id(v.ty);
+        let want: f32 = v.expected.iter().zip(&act_deq).map(|(w, x)| w * x).sum();
+        let got = match ty {
+            GgmlType::Q2_K => dot_q2_k_q8_k(v.quant, &act_q8k, 1),
+            GgmlType::Q3_K => dot_q3_k_q8_k(v.quant, &act_q8k, 1),
+            GgmlType::Q4_K => dot_q4_k_q8_k(v.quant, &act_q8k, 1),
+            GgmlType::Q5_K => dot_q5_k_q8_k(v.quant, &act_q8k, 1),
+            GgmlType::Q6_K => dot_q6_k_q8_k(v.quant, &act_q8k, 1),
+            _ => unreachable!(),
+        };
+        let tol = 1e-3 * want.abs().max(1.0);
+        assert!((got - want).abs() <= tol, "{}/{}: got {got:.6e} want {want:.6e}", v.name, v.kind);
+    }
 }

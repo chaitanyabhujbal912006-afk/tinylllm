@@ -96,8 +96,13 @@ fn rd_f32(b: &[u8]) -> f32 {
     f32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
+#[inline]
+fn rd_i16(b: &[u8]) -> i16 {
+    i16::from_le_bytes([b[0], b[1]])
+}
+
 /// Mirror of ggml's `get_scale_min_k4`: extract the scale/min 6-bit values for
-// K-quant group `j` from the packed `scales` bytes (little-endian).
+/// K-quant group `j` from the packed `scales` bytes (little-endian).
 #[inline]
 fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
     if j < 4 {
@@ -105,6 +110,36 @@ fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
     } else {
         ((scales[j + 4] & 0x0f) | ((scales[j - 4] >> 6) << 4), (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4))
     }
+}
+
+/// Unpack the 12-byte `scales` array of `Q4_K`/`Q5_K` into 8 6-bit scales and 8 6-bit mins.
+#[inline]
+fn unpack_k4_scales_mins(scales_raw: &[u8]) -> ([u8; 8], [u8; 8]) {
+    let mut sc = [0u8; 8];
+    let mut mn = [0u8; 8];
+    for j in 0..8 {
+        (sc[j], mn[j]) = get_scale_min_k4(j, scales_raw);
+    }
+    (sc, mn)
+}
+
+/// Unpack the 12-byte `scales` array of `Q3_K` into 16 signed `i8` scale bytes (still biased by +32).
+#[inline]
+fn unpack_q3_scales(scales_raw: &[u8]) -> [i8; 16] {
+    let mut a = [
+        u32::from_le_bytes([scales_raw[0], scales_raw[1], scales_raw[2], scales_raw[3]]),
+        u32::from_le_bytes([scales_raw[4], scales_raw[5], scales_raw[6], scales_raw[7]]),
+        u32::from_le_bytes([scales_raw[8], scales_raw[9], scales_raw[10], scales_raw[11]]),
+        0u32,
+    ];
+    let kmask1: u32 = 0x0303_0303;
+    let kmask2: u32 = 0x0f0f_0f0f;
+    let t = a[2];
+    a[2] = ((a[0] >> 4) & kmask2) | (((t >> 4) & kmask1) << 4);
+    a[3] = ((a[1] >> 4) & kmask2) | (((t >> 6) & kmask1) << 4);
+    a[0] = (a[0] & kmask2) | ((t & kmask1) << 4);
+    a[1] = (a[1] & kmask2) | (((t >> 2) & kmask1) << 4);
+    std::array::from_fn(|i| (a[i >> 2] >> (8 * (i & 3))) as u8 as i8)
 }
 
 // ---------------------------------------------------------------- dequantization
@@ -187,23 +222,7 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], n: usize, out: &mut [f32]) {
                 let d = rd_f16(&blk[108..110]);
                 let hmask = &blk[0..32];
                 let qs = &blk[32..96];
-                let scales_raw = &blk[96..108];
-                let mut a = [0u32; 4];
-                a[0] = u32::from_le_bytes([scales_raw[0], scales_raw[1], scales_raw[2], scales_raw[3]]);
-                a[1] = u32::from_le_bytes([scales_raw[4], scales_raw[5], scales_raw[6], scales_raw[7]]);
-                a[2] = u32::from_le_bytes([scales_raw[8], scales_raw[9], scales_raw[10], scales_raw[11]]);
-                a[3] = 0;
-                let kmask1: u32 = 0x0303_0303;
-                let kmask2: u32 = 0x0f0f_0f0f;
-                let t = a[2];
-                a[2] = ((a[0] >> 4) & kmask2) | (((t >> 4) & kmask1) << 4);
-                a[3] = ((a[1] >> 4) & kmask2) | (((t >> 6) & kmask1) << 4);
-                a[0] = (a[0] & kmask2) | ((t & kmask1) << 4);
-                a[1] = (a[1] & kmask2) | (((t >> 2) & kmask1) << 4);
-                let mut scales = [0i8; 16];
-                for i in 0..16usize {
-                    scales[i] = (a[i >> 2] >> (8 * (i & 3))) as u8 as i8;
-                }
+                let scales = unpack_q3_scales(&blk[96..108]);
                 let mut is = 0usize;
                 let mut qpos = 0usize;
                 let mut outp = bi * QK_K;
@@ -470,6 +489,233 @@ pub fn dot_q4_0_q8_0_scalar(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
     sum
 }
 
+pub fn dot_q2_k_q8_k_scalar(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+    assert!(w.len() >= nblocks * Q2_K_BYTES && x.len() >= nblocks * Q8_K_BYTES);
+    let mut sumf = 0.0f32;
+    for b in 0..nblocks {
+        let wb = &w[b * Q2_K_BYTES..(b + 1) * Q2_K_BYTES];
+        let xb = &x[b * Q8_K_BYTES..(b + 1) * Q8_K_BYTES];
+        let scales = &wb[0..16];
+        let qs = &wb[16..80];
+        let dw = rd_f16(&wb[80..82]);
+        let dmin_w = rd_f16(&wb[82..84]);
+        let dx = rd_f32(&xb[0..4]);
+        let q8 = &xb[4..260];
+        let bsums = &xb[260..292];
+
+        let mut summs = 0i32;
+        for j in 0..16 {
+            summs += rd_i16(&bsums[2 * j..2 * j + 2]) as i32 * (scales[j] >> 4) as i32;
+        }
+        let mut isum = 0i32;
+        let mut is = 0usize;
+        let mut q8_off = 0usize;
+        for k in 0..2 {
+            let q2 = &qs[k * 32..(k + 1) * 32];
+            for j in 0..4 {
+                let shift = j * 2;
+                let d0 = (scales[is] & 0x0f) as i32;
+                is += 1;
+                let mut isuml = 0i32;
+                for l in 0..16 {
+                    isuml += (q8[q8_off + l] as i8 as i32) * (((q2[l] >> shift) & 3) as i32);
+                }
+                isum += d0 * isuml;
+
+                let d1 = (scales[is] & 0x0f) as i32;
+                is += 1;
+                let mut isuml = 0i32;
+                for l in 16..32 {
+                    isuml += (q8[q8_off + l] as i8 as i32) * (((q2[l] >> shift) & 3) as i32);
+                }
+                isum += d1 * isuml;
+                q8_off += 32;
+            }
+        }
+        sumf += (dx * dw) * isum as f32 - (dx * dmin_w) * summs as f32;
+    }
+    sumf
+}
+
+pub fn dot_q3_k_q8_k_scalar(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+    assert!(w.len() >= nblocks * Q3_K_BYTES && x.len() >= nblocks * Q8_K_BYTES);
+    let mut sumf = 0.0f32;
+    let mut aux8 = [0i8; QK_K];
+    for b in 0..nblocks {
+        let wb = &w[b * Q3_K_BYTES..(b + 1) * Q3_K_BYTES];
+        let xb = &x[b * Q8_K_BYTES..(b + 1) * Q8_K_BYTES];
+        let hmask = &wb[0..32];
+        let qs = &wb[32..96];
+        let scales = unpack_q3_scales(&wb[96..108]);
+        let dw = rd_f16(&wb[108..110]);
+        let dx = rd_f32(&xb[0..4]);
+        let q8 = &xb[4..260];
+
+        let mut a_off = 0usize;
+        let mut m = 1u8;
+        for ci in 0..2 {
+            let q3 = &qs[ci * 32..(ci + 1) * 32];
+            for shift in [0u32, 2, 4, 6] {
+                for l in 0..32 {
+                    let mut v = ((q3[l] >> shift) & 3) as i8;
+                    if hmask[l] & m == 0 {
+                        v -= 4;
+                    }
+                    aux8[a_off + l] = v;
+                }
+                a_off += 32;
+                m <<= 1;
+            }
+        }
+        let mut isum = 0i32;
+        for j in 0..16 {
+            let sc = scales[j] as i32 - 32;
+            let mut s16 = 0i32;
+            for l in 0..16 {
+                s16 += (q8[j * 16 + l] as i8 as i32) * (aux8[j * 16 + l] as i32);
+            }
+            isum += sc * s16;
+        }
+        sumf += (dw * dx) * isum as f32;
+    }
+    sumf
+}
+
+pub fn dot_q4_k_q8_k_scalar(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+    assert!(w.len() >= nblocks * Q4_K_BYTES && x.len() >= nblocks * Q8_K_BYTES);
+    let mut sumf = 0.0f32;
+    for b in 0..nblocks {
+        let wb = &w[b * Q4_K_BYTES..(b + 1) * Q4_K_BYTES];
+        let xb = &x[b * Q8_K_BYTES..(b + 1) * Q8_K_BYTES];
+        let dw = rd_f16(&wb[0..2]);
+        let dmin_w = rd_f16(&wb[2..4]);
+        let (scales, mins) = unpack_k4_scales_mins(&wb[4..16]);
+        let qs = &wb[16..144];
+        let dx = rd_f32(&xb[0..4]);
+        let q8 = &xb[4..260];
+        let bsums = &xb[260..292];
+
+        let mut sumi = 0i32;
+        for j in 0..16 {
+            sumi += rd_i16(&bsums[2 * j..2 * j + 2]) as i32 * mins[j / 2] as i32;
+        }
+        let mut isum = 0i32;
+        let mut is = 0usize;
+        let mut q8_off = 0usize;
+        for ci in 0..4 {
+            let q4 = &qs[ci * 32..(ci + 1) * 32];
+            let sc_l = scales[is] as i32;
+            is += 1;
+            let mut s_l = 0i32;
+            for l in 0..32 {
+                s_l += (q8[q8_off + l] as i8 as i32) * ((q4[l] & 0x0f) as i32);
+            }
+            isum += sc_l * s_l;
+            q8_off += 32;
+
+            let sc_h = scales[is] as i32;
+            is += 1;
+            let mut s_h = 0i32;
+            for l in 0..32 {
+                s_h += (q8[q8_off + l] as i8 as i32) * ((q4[l] >> 4) as i32);
+            }
+            isum += sc_h * s_h;
+            q8_off += 32;
+        }
+        sumf += (dw * dx) * isum as f32 - (dmin_w * dx) * sumi as f32;
+    }
+    sumf
+}
+
+pub fn dot_q5_k_q8_k_scalar(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+    assert!(w.len() >= nblocks * Q5_K_BYTES && x.len() >= nblocks * Q8_K_BYTES);
+    let mut sumf = 0.0f32;
+    for b in 0..nblocks {
+        let wb = &w[b * Q5_K_BYTES..(b + 1) * Q5_K_BYTES];
+        let xb = &x[b * Q8_K_BYTES..(b + 1) * Q8_K_BYTES];
+        let dw = rd_f16(&wb[0..2]);
+        let dmin_w = rd_f16(&wb[2..4]);
+        let (scales, mins) = unpack_k4_scales_mins(&wb[4..16]);
+        let qh = &wb[16..48];
+        let qs = &wb[48..176];
+        let dx = rd_f32(&xb[0..4]);
+        let q8 = &xb[4..260];
+        let bsums = &xb[260..292];
+
+        let mut sumi = 0i32;
+        for j in 0..16 {
+            sumi += rd_i16(&bsums[2 * j..2 * j + 2]) as i32 * mins[j / 2] as i32;
+        }
+        let mut isum = 0i32;
+        let mut is = 0usize;
+        let mut q8_off = 0usize;
+        let mut u1 = 1u8;
+        let mut u2 = 2u8;
+        for ci in 0..4 {
+            let q4 = &qs[ci * 32..(ci + 1) * 32];
+            let sc_l = scales[is] as i32;
+            is += 1;
+            let mut s_l = 0i32;
+            for l in 0..32 {
+                let q = ((q4[l] & 0x0f) as i32) + if qh[l] & u1 != 0 { 16 } else { 0 };
+                s_l += (q8[q8_off + l] as i8 as i32) * q;
+            }
+            isum += sc_l * s_l;
+            q8_off += 32;
+
+            let sc_h = scales[is] as i32;
+            is += 1;
+            let mut s_h = 0i32;
+            for l in 0..32 {
+                let q = ((q4[l] >> 4) as i32) + if qh[l] & u2 != 0 { 16 } else { 0 };
+                s_h += (q8[q8_off + l] as i8 as i32) * q;
+            }
+            isum += sc_h * s_h;
+            q8_off += 32;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+        sumf += (dw * dx) * isum as f32 - (dmin_w * dx) * sumi as f32;
+    }
+    sumf
+}
+
+pub fn dot_q6_k_q8_k_scalar(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+    assert!(w.len() >= nblocks * Q6_K_BYTES && x.len() >= nblocks * Q8_K_BYTES);
+    let mut sumf = 0.0f32;
+    for b in 0..nblocks {
+        let wb = &w[b * Q6_K_BYTES..(b + 1) * Q6_K_BYTES];
+        let xb = &x[b * Q8_K_BYTES..(b + 1) * Q8_K_BYTES];
+        let ql = &wb[0..128];
+        let qh = &wb[128..192];
+        let sc = &wb[192..208];
+        let dw = rd_f16(&wb[208..210]);
+        let dx = rd_f32(&xb[0..4]);
+        let q8 = &xb[4..260];
+
+        let mut isum = 0i32;
+        for ci in 0..2 {
+            let q4 = &ql[ci * 64..(ci + 1) * 64];
+            let qhp = &qh[ci * 32..(ci + 1) * 32];
+            let q8p = &q8[ci * 128..(ci + 1) * 128];
+            let scp = &sc[ci * 8..(ci + 1) * 8];
+            for l in 0..32 {
+                let is2 = l / 16;
+                let q1 = ((q4[l] & 0x0f) | ((qhp[l] & 3) << 4)) as i32 - 32;
+                let q2 = ((q4[l + 32] & 0x0f) | (((qhp[l] >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((q4[l] >> 4) | (((qhp[l] >> 4) & 3) << 4)) as i32 - 32;
+                let q4v = ((q4[l + 32] >> 4) | (((qhp[l] >> 6) & 3) << 4)) as i32 - 32;
+                isum += (scp[is2] as i8 as i32) * (q8p[l] as i8 as i32) * q1;
+                isum += (scp[is2 + 2] as i8 as i32) * (q8p[l + 32] as i8 as i32) * q2;
+                isum += (scp[is2 + 4] as i8 as i32) * (q8p[l + 64] as i8 as i32) * q3;
+                isum += (scp[is2 + 6] as i8 as i32) * (q8p[l + 96] as i8 as i32) * q4v;
+            }
+        }
+        sumf += (dw * dx) * isum as f32;
+    }
+    sumf
+}
+
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::{Q4_0_BYTES, Q8_0_BYTES};
@@ -673,6 +919,31 @@ pub fn dot4_q4_0_q8_0(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [
         return unsafe { avx2::dot4_q4_0_q8_0(w, row_bytes, x, nblocks) };
     }
     std::array::from_fn(|r| dot_q4_0_q8_0_scalar(&w[r * row_bytes..], x, nblocks))
+}
+
+#[inline]
+pub fn dot_q2_k_q8_k(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+    dot_q2_k_q8_k_scalar(w, x, nblocks)
+}
+
+#[inline]
+pub fn dot_q3_k_q8_k(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+    dot_q3_k_q8_k_scalar(w, x, nblocks)
+}
+
+#[inline]
+pub fn dot_q4_k_q8_k(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+    dot_q4_k_q8_k_scalar(w, x, nblocks)
+}
+
+#[inline]
+pub fn dot_q5_k_q8_k(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+    dot_q5_k_q8_k_scalar(w, x, nblocks)
+}
+
+#[inline]
+pub fn dot_q6_k_q8_k(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+    dot_q6_k_q8_k_scalar(w, x, nblocks)
 }
 
 /// `f32 x f32` dot product (8 independent accumulators so the compiler can vectorize).
