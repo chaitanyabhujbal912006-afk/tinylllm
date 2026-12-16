@@ -3,7 +3,7 @@
 use crate::gguf::GgmlType;
 use crate::quant::{
     dequantize_row, dot4_q4_0_q8_0, dot4_q8_0_q8_0, dot_f16_f32, dot_f32_bytes, dot_q4_0_q8_0, dot_q8_0_q8_0,
-    quantize_q8_0, Q8_0_BYTES, QK,
+    quantize_q8_0, quantize_q8_k, Q8_0_BYTES, Q8_K_BYTES, QK, QK_K,
 };
 use rayon::prelude::*;
 
@@ -17,18 +17,32 @@ pub struct WeightView<'a> {
     pub cols: usize,
 }
 
-/// An activation vector plus (when its length allows) its `Q8_0` quantization, so one
-/// quantization pass can be shared by several matrix-vector products.
+/// An activation vector plus (when its length and model weights require it) its `Q8_0`
+/// and/or `Q8_K` quantizations, so one quantization pass can be shared across matrices.
 pub struct Act {
     pub x: Vec<f32>,
     pub q8: Vec<u8>,
+    pub q8k: Vec<u8>,
     has_q8: bool,
+    has_q8k: bool,
 }
 
 impl Act {
     pub fn new(n: usize) -> Act {
-        let has_q8 = n % QK == 0;
-        Act { x: vec![0.0; n], q8: vec![0; if has_q8 { n / QK * Q8_0_BYTES } else { 0 }], has_q8 }
+        Self::new_with(n, true, true)
+    }
+
+    /// Create an activation buffer that only allocates/computes the requested quantized forms.
+    pub fn new_with(n: usize, need_q8: bool, need_q8k: bool) -> Act {
+        let has_q8 = need_q8 && n % QK == 0;
+        let has_q8k = need_q8k && n % QK_K == 0;
+        Act {
+            x: vec![0.0; n],
+            q8: vec![0; if has_q8 { n / QK * Q8_0_BYTES } else { 0 }],
+            q8k: vec![0; if has_q8k { n / QK_K * Q8_K_BYTES } else { 0 }],
+            has_q8,
+            has_q8k,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -50,6 +64,9 @@ impl Act {
     pub fn requantize(&mut self) {
         if self.has_q8 {
             quantize_q8_0(&self.x, &mut self.q8);
+        }
+        if self.has_q8k {
+            quantize_q8_k(&self.x, &mut self.q8k);
         }
     }
 }

@@ -330,7 +330,7 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], n: usize, out: &mut [f32]) {
                 let d = rd_f32(&blk[0..4]);
                 let qs = &blk[4..260];
                 for j in 0..QK_K {
-                    out[bi * QK_K + j] = d * qs[j] as f32;
+                    out[bi * QK_K + j] = d * (qs[j] as i8 as f32);
                 }
             }
         }
@@ -394,6 +394,46 @@ fn quantize_q8_0_ggml_avx2(x: &[f32], out: &mut [u8]) {
         o[..2].copy_from_slice(&f32_to_f16(amax / 127.0).to_le_bytes());
         for (j, v) in blk.iter().enumerate() {
             o[2 + j] = round_ties_even(v * id) as i8 as u8;
+        }
+    }
+}
+
+/// Quantize `x` (length multiple of 256) into `Q8_K` super-blocks. `out` must hold
+/// `x.len() / 256 * 292` bytes.
+///
+/// Replicates ggml's `quantize_row_q8_K_ref`: `max` preserves the sign of the largest-magnitude
+/// element, `iscale = -127.0 / max`, `d = 1.0 / iscale`, `qs[j]` uses round-ties-even clamped to
+/// `<= 127`, and `bsums[0..16]` stores the 16-element `i16` partial sums.
+pub fn quantize_q8_k(x: &[f32], out: &mut [u8]) {
+    debug_assert_eq!(x.len() % QK_K, 0);
+    debug_assert!(out.len() >= x.len() / QK_K * Q8_K_BYTES);
+    for (i, blk) in x.chunks_exact(QK_K).enumerate() {
+        let o = &mut out[i * Q8_K_BYTES..(i + 1) * Q8_K_BYTES];
+        let mut max = 0.0f32;
+        let mut amax = 0.0f32;
+        for &v in blk {
+            let ax = v.abs();
+            if ax > amax {
+                amax = ax;
+                max = v;
+            }
+        }
+        if amax == 0.0 {
+            o.fill(0);
+            continue;
+        }
+        let iscale = -127.0f32 / max;
+        o[0..4].copy_from_slice(&(1.0f32 / iscale).to_le_bytes());
+        for (j, &v) in blk.iter().enumerate() {
+            let q = (round_ties_even(iscale * v) as i32).min(127) as i8;
+            o[4 + j] = q as u8;
+        }
+        for j in 0..(QK_K / 16) {
+            let mut sum = 0i32;
+            for ii in 0..16 {
+                sum += o[4 + j * 16 + ii] as i8 as i32;
+            }
+            o[260 + j * 2..262 + j * 2].copy_from_slice(&(sum as i16).to_le_bytes());
         }
     }
 }
@@ -916,5 +956,56 @@ mod tests {
         assert!((dot_f32_bytes(&bytes, &b) - want).abs() < 1e-4);
         let h: Vec<u8> = a.iter().flat_map(|v| f32_to_f16(*v).to_le_bytes()).collect();
         assert!((dot_f16_f32(&h, &b) - want).abs() < 5e-2);
+    }
+
+    #[test]
+    fn q8_k_quantize_and_dequantize_roundtrip() {
+        let mut r = Lcg(99);
+        let x: Vec<f32> = (0..512).map(|_| r.f() * 7.5).collect();
+        let mut q = vec![0u8; 2 * Q8_K_BYTES];
+        quantize_q8_k(&x, &mut q);
+
+        // Verify signed d, bsums, and dequantize roundtrip (including negative values).
+        let mut back = vec![0.0f32; 512];
+        dequantize_row(GgmlType::Q8_K, &q, 512, &mut back);
+        for (bi, (xb, bb)) in x.chunks(QK_K).zip(back.chunks(QK_K)).enumerate() {
+            let qb = &q[bi * Q8_K_BYTES..(bi + 1) * Q8_K_BYTES];
+            let amax = xb.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (a, b) in xb.iter().zip(bb) {
+                let bound = amax * (0.5 / 127.0) + 1e-5;
+                assert!((a - b).abs() <= bound, "block {bi}: {a} vs {b}");
+            }
+            for j in 0..16 {
+                let bsum = i16::from_le_bytes([qb[260 + 2 * j], qb[261 + 2 * j]]);
+                let want: i32 = (0..16).map(|ii| qb[4 + j * 16 + ii] as i8 as i32).sum();
+                assert_eq!(bsum as i32, want, "block {bi} bsum {j}");
+            }
+        }
+
+        // All-zero block stays zero across d, qs, and bsums.
+        let z = vec![0.0f32; QK_K];
+        let mut qz = vec![0xffu8; Q8_K_BYTES];
+        quantize_q8_k(&z, &mut qz);
+        assert!(qz.iter().all(|&b| b == 0));
+
+        // Exact tie-rounding + negative max preservation check.
+        let mut tx = vec![0.0f32; QK_K];
+        tx[0] = 127.0; // max = 127.0 -> iscale = -1.0 -> d = -1.0
+        tx[1] = -2.5; // +2.5 -> ties to even -> 2
+        tx[2] = -3.5; // +3.5 -> ties to even -> 4
+        tx[3] = 2.5; // -2.5 -> ties to even -> -2
+        let mut qt = vec![0u8; Q8_K_BYTES];
+        quantize_q8_k(&tx, &mut qt);
+        assert_eq!(rd_f32(&qt[0..4]), -1.0);
+        assert_eq!(qt[4] as i8, -127);
+        assert_eq!(qt[5] as i8, 2);
+        assert_eq!(qt[6] as i8, 4);
+        assert_eq!(qt[7] as i8, -2);
+        let mut tb = vec![0.0f32; QK_K];
+        dequantize_row(GgmlType::Q8_K, &qt, QK_K, &mut tb);
+        assert_eq!(tb[0], 127.0);
+        assert_eq!(tb[1], -2.0);
+        assert_eq!(tb[2], -4.0);
+        assert_eq!(tb[3], 2.0);
     }
 }

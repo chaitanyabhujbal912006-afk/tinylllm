@@ -150,6 +150,27 @@ struct Layer {
     w_down: W,
 }
 
+struct ActNeeds {
+    q8: bool,
+    q8k: bool,
+}
+
+impl ActNeeds {
+    fn from_types(tys: impl IntoIterator<Item = GgmlType>) -> Self {
+        let mut out = Self { q8: false, q8k: false };
+        for ty in tys {
+            match ty {
+                GgmlType::Q4_0 | GgmlType::Q8_0 => out.q8 = true,
+                GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K => {
+                    out.q8k = true
+                }
+                GgmlType::F32 | GgmlType::F16 | GgmlType::Q8_K => {}
+            }
+        }
+        out
+    }
+}
+
 pub struct Model {
     gguf: GgufFile,
     pub cfg: Config,
@@ -158,6 +179,9 @@ pub struct Model {
     out_norm: Vec<f32>,
     output: W,
     inv_freq: Vec<f32>,
+    dim_needs: ActNeeds,
+    q_needs: ActNeeds,
+    ffn_needs: ActNeeds,
 }
 
 impl Model {
@@ -215,8 +239,16 @@ impl Model {
             None
         };
         let inv_freq = rope_inv_freq(cfg.n_rot, cfg.rope_base, factors.as_deref());
+        let dim_needs = ActNeeds::from_types(
+            layers
+                .iter()
+                .flat_map(|l| [l.wq.ty, l.wk.ty, l.wv.ty, l.w_gate.ty, l.w_up.ty])
+                .chain(std::iter::once(output.ty)),
+        );
+        let q_needs = ActNeeds::from_types(layers.iter().map(|l| l.wo.ty));
+        let ffn_needs = ActNeeds::from_types(layers.iter().map(|l| l.w_down.ty));
 
-        Ok(Model { gguf, cfg, layers, tok_embd, out_norm, output, inv_freq })
+        Ok(Model { gguf, cfg, layers, tok_embd, out_norm, output, inv_freq, dim_needs, q_needs, ffn_needs })
     }
 
     pub fn gguf(&self) -> &GgufFile {
@@ -360,9 +392,9 @@ impl<'m> Session<'m> {
             up: vec![0.0; c.ffn_dim],
             tmp_dim: vec![0.0; c.dim],
             logits: vec![0.0; c.vocab_size],
-            act_dim: Act::new(c.dim),
-            act_q: Act::new(c.q_dim()),
-            act_ffn: Act::new(c.ffn_dim),
+            act_dim: Act::new_with(c.dim, model.dim_needs.q8, model.dim_needs.q8k),
+            act_q: Act::new_with(c.q_dim(), model.q_needs.q8, model.q_needs.q8k),
+            act_ffn: Act::new_with(c.ffn_dim, model.ffn_needs.q8, model.ffn_needs.q8k),
         })
     }
 
@@ -412,7 +444,9 @@ impl<'m> Session<'m> {
         let n_ctx = self.n_ctx;
 
         let b = self.batch.get_or_insert_with(|| {
-            let mk = |len: usize| (0..PREFILL_BATCH).map(|_| Act::new(len)).collect::<Vec<_>>();
+            let mk = |len: usize, needs: &ActNeeds| {
+                (0..PREFILL_BATCH).map(|_| Act::new_with(len, needs.q8, needs.q8k)).collect::<Vec<_>>()
+            };
             Box::new(Batch {
                 cap: PREFILL_BATCH,
                 x: vec![0.0; PREFILL_BATCH * dim],
@@ -425,9 +459,9 @@ impl<'m> Session<'m> {
                 up: vec![0.0; PREFILL_BATCH * ffn],
                 tmp: vec![0.0; PREFILL_BATCH * dim],
                 mm_scratch: Vec::new(),
-                act_dim: mk(dim),
-                act_q: mk(q_dim),
-                act_ffn: mk(ffn),
+                act_dim: mk(dim, &m.dim_needs),
+                act_q: mk(q_dim, &m.q_needs),
+                act_ffn: mk(ffn, &m.ffn_needs),
             })
         });
         debug_assert!(n <= b.cap);
