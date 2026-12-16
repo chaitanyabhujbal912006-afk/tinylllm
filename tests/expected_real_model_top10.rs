@@ -1,4 +1,5 @@
 #[allow(dead_code)]
+#[allow(clippy::excessive_precision)]
 const EXPECTED_TOP10: [[(u32, f32); 10]; 18] = [
     [
         (529, 10.8849f32),
