@@ -90,12 +90,19 @@ impl MetaValue {
 }
 
 /// Tensor storage types this engine can compute with.
+#[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GgmlType {
     F32,
     F16,
     Q4_0,
     Q8_0,
+    Q2_K,
+    Q3_K,
+    Q4_K,
+    Q5_K,
+    Q6_K,
+    Q8_K,
 }
 
 impl GgmlType {
@@ -105,6 +112,12 @@ impl GgmlType {
             1 => Some(GgmlType::F16),
             2 => Some(GgmlType::Q4_0),
             8 => Some(GgmlType::Q8_0),
+            10 => Some(GgmlType::Q2_K),
+            11 => Some(GgmlType::Q3_K),
+            12 => Some(GgmlType::Q4_K),
+            13 => Some(GgmlType::Q5_K),
+            14 => Some(GgmlType::Q6_K),
+            15 => Some(GgmlType::Q8_K),
             _ => None,
         }
     }
@@ -113,6 +126,12 @@ impl GgmlType {
         match self {
             GgmlType::F32 | GgmlType::F16 => 1,
             GgmlType::Q4_0 | GgmlType::Q8_0 => 32,
+            GgmlType::Q2_K
+            | GgmlType::Q3_K
+            | GgmlType::Q4_K
+            | GgmlType::Q5_K
+            | GgmlType::Q6_K
+            | GgmlType::Q8_K => 256,
         }
     }
     /// Bytes per block.
@@ -122,6 +141,12 @@ impl GgmlType {
             GgmlType::F16 => 2,
             GgmlType::Q4_0 => 18,
             GgmlType::Q8_0 => 34,
+            GgmlType::Q2_K => 84,
+            GgmlType::Q3_K => 110,
+            GgmlType::Q4_K => 144,
+            GgmlType::Q5_K => 176,
+            GgmlType::Q6_K => 210,
+            GgmlType::Q8_K => 292,
         }
     }
     /// Bytes needed for a row of `n` elements (`n` must be a multiple of the block size).
@@ -172,7 +197,7 @@ impl TensorInfo {
     pub fn ggml_type(&self) -> Result<GgmlType> {
         GgmlType::from_id(self.ty_id).ok_or_else(|| {
             Error::Unsupported(format!(
-                "tensor '{}' uses type {} (id {}); supported: F32, F16, Q4_0, Q8_0",
+                "tensor '{}' uses type {} (id {}); supported: F32, F16, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K",
                 self.name,
                 type_name(self.ty_id),
                 self.ty_id
@@ -508,7 +533,7 @@ mod tests {
         assert_eq!(t.byte_size().unwrap(), 64 / 32 * 34 * 3);
         let bad = TensorInfo { name: "w".into(), dims: vec![33], ty_id: 2, offset: 0 };
         assert!(bad.byte_size().is_err());
-        let unsup = TensorInfo { name: "w".into(), dims: vec![256], ty_id: 12, offset: 0 };
+        let unsup = TensorInfo { name: "w".into(), dims: vec![256], ty_id: 3, offset: 0 };
         assert!(matches!(unsup.byte_size(), Err(Error::Unsupported(_))));
         let ovf = TensorInfo { name: "w".into(), dims: vec![u64::MAX, 2], ty_id: 0, offset: 0 };
         assert!(ovf.n_elements().is_err());

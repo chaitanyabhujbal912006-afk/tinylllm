@@ -2,8 +2,8 @@
 
 use crate::gguf::GgmlType;
 use crate::quant::{
-    dot4_q4_0_q8_0, dot4_q8_0_q8_0, dot_f16_f32, dot_f32_bytes, dot_q4_0_q8_0, dot_q8_0_q8_0, quantize_q8_0,
-    Q8_0_BYTES, QK,
+    dequantize_row, dot4_q4_0_q8_0, dot4_q8_0_q8_0, dot_f16_f32, dot_f32_bytes, dot_q4_0_q8_0, dot_q8_0_q8_0,
+    quantize_q8_0, Q8_0_BYTES, QK,
 };
 use rayon::prelude::*;
 
@@ -90,6 +90,12 @@ pub fn matvec(out: &mut [f32], w: &WeightView, act: &Act) {
                 GgmlType::F16 => dot_f16_f32(wr, &act.x),
                 GgmlType::Q8_0 => dot_q8_0_q8_0(wr, &act.q8, nb),
                 GgmlType::Q4_0 => dot_q4_0_q8_0(wr, &act.q8, nb),
+                GgmlType::Q2_K
+                | GgmlType::Q3_K
+                | GgmlType::Q4_K
+                | GgmlType::Q5_K
+                | GgmlType::Q6_K
+                | GgmlType::Q8_K => dot_dequant(w.ty, wr, w.cols, &act.x),
             };
             k += 1;
         }
@@ -104,6 +110,14 @@ pub fn matvec(out: &mut [f32], w: &WeightView, act: &Act) {
     }
 }
 
+/// Dot a quantized weight row against `act.x` by dequantizing the row to f32 first.
+/// Used for K-quant weight types (reference path; optimized kernels are a later perf item).
+fn dot_dequant(ty: GgmlType, wr: &[u8], n: usize, act: &[f32]) -> f32 {
+    let mut wf = vec![0.0f32; n];
+    dequantize_row(ty, wr, n, &mut wf);
+    wf.iter().zip(act).map(|(wv, xv)| wv * xv).sum()
+}
+
 #[inline]
 fn dot_single(ty: GgmlType, wr: &[u8], act: &Act, nb: usize) -> f32 {
     match ty {
@@ -111,6 +125,12 @@ fn dot_single(ty: GgmlType, wr: &[u8], act: &Act, nb: usize) -> f32 {
         GgmlType::F16 => dot_f16_f32(wr, &act.x),
         GgmlType::Q8_0 => dot_q8_0_q8_0(wr, &act.q8, nb),
         GgmlType::Q4_0 => dot_q4_0_q8_0(wr, &act.q8, nb),
+        GgmlType::Q2_K
+        | GgmlType::Q3_K
+        | GgmlType::Q4_K
+        | GgmlType::Q5_K
+        | GgmlType::Q6_K
+        | GgmlType::Q8_K => dot_dequant(ty, wr, nb * QK, &act.x),
     }
 }
 

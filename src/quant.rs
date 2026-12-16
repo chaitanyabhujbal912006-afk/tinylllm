@@ -14,6 +14,15 @@ pub const QK: usize = 32;
 pub const Q8_0_BYTES: usize = 34;
 pub const Q4_0_BYTES: usize = 18;
 
+// K-quant super-block size (elements per block) and block byte sizes, matching ggml.
+pub const QK_K: usize = 256;
+pub const Q2_K_BYTES: usize = 84;
+pub const Q3_K_BYTES: usize = 110;
+pub const Q4_K_BYTES: usize = 144;
+pub const Q5_K_BYTES: usize = 176;
+pub const Q6_K_BYTES: usize = 210;
+pub const Q8_K_BYTES: usize = 292;
+
 // ---------------------------------------------------------------- f16 <-> f32
 
 #[inline]
@@ -82,6 +91,22 @@ fn rd_f16(b: &[u8]) -> f32 {
     f16_to_f32(u16::from_le_bytes([b[0], b[1]]))
 }
 
+#[inline]
+fn rd_f32(b: &[u8]) -> f32 {
+    f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// Mirror of ggml's `get_scale_min_k4`: extract the scale/min 6-bit values for
+// K-quant group `j` from the packed `scales` bytes (little-endian).
+#[inline]
+fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (scales[j] & 63, scales[j + 4] & 63)
+    } else {
+        ((scales[j + 4] & 0x0f) | ((scales[j - 4] >> 6) << 4), (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4))
+    }
+}
+
 // ---------------------------------------------------------------- dequantization
 
 /// Dequantize one row of `n` elements of type `ty` from `src` into `out[..n]`.
@@ -113,6 +138,199 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], n: usize, out: &mut [f32]) {
                     let q = blk[2 + j];
                     out[bi * QK + j] = d * (((q & 0x0f) as i32 - 8) as f32);
                     out[bi * QK + j + 16] = d * (((q >> 4) as i32 - 8) as f32);
+                }
+            }
+        }
+        GgmlType::Q2_K => {
+            // byte layout: scales[16] | qs[64] | d(half) | dmin(half)
+            // Mirrors ggml's sequential `*y++` write: qs is re-read at shifts 0,2,4,6
+            // while the output cursor advances through all 256 elements.
+            for (bi, blk) in src.chunks_exact(Q2_K_BYTES).take(n / QK_K).enumerate() {
+                let scales = &blk[0..16];
+                let qs = &blk[16..80];
+                let d = rd_f16(&blk[80..82]);
+                let dmin = rd_f16(&blk[82..84]);
+                let mut is = 0usize;
+                let mut outp = bi * QK_K;
+                for ci in 0..2usize {
+                    let qpos = ci * 32;
+                    let mut shift = 0u32;
+                    for _ in 0..4usize {
+                        let sc = scales[is];
+                        is += 1;
+                        let dl = d * (sc & 0x0f) as f32;
+                        let ml = dmin * (sc >> 4) as f32;
+                        for l in 0..16usize {
+                            let qv = ((qs[qpos + l] >> shift) & 3) as i8;
+                            out[outp] = dl * qv as f32 - ml;
+                            outp += 1;
+                        }
+                        let sc = scales[is];
+                        is += 1;
+                        let dl = d * (sc & 0x0f) as f32;
+                        let ml = dmin * (sc >> 4) as f32;
+                        for l in 0..16usize {
+                            let qv = ((qs[qpos + 16 + l] >> shift) & 3) as i8;
+                            out[outp] = dl * qv as f32 - ml;
+                            outp += 1;
+                        }
+                        shift += 2;
+                    }
+                }
+            }
+        }
+        GgmlType::Q3_K => {
+            // byte layout: hmask[32] | qs[64] | scales[12] | d(half)
+            // Mirrors ggml exactly: output cursor advances sequentially, qs advances
+            // 32 bytes per chunk, while hmask is fixed and m cycles across chunks.
+            for (bi, blk) in src.chunks_exact(Q3_K_BYTES).take(n / QK_K).enumerate() {
+                let d = rd_f16(&blk[108..110]);
+                let hmask = &blk[0..32];
+                let qs = &blk[32..96];
+                let scales_raw = &blk[96..108];
+                let mut a = [0u32; 4];
+                a[0] = u32::from_le_bytes([scales_raw[0], scales_raw[1], scales_raw[2], scales_raw[3]]);
+                a[1] = u32::from_le_bytes([scales_raw[4], scales_raw[5], scales_raw[6], scales_raw[7]]);
+                a[2] = u32::from_le_bytes([scales_raw[8], scales_raw[9], scales_raw[10], scales_raw[11]]);
+                a[3] = 0;
+                let kmask1: u32 = 0x0303_0303;
+                let kmask2: u32 = 0x0f0f_0f0f;
+                let t = a[2];
+                a[2] = ((a[0] >> 4) & kmask2) | (((t >> 4) & kmask1) << 4);
+                a[3] = ((a[1] >> 4) & kmask2) | (((t >> 6) & kmask1) << 4);
+                a[0] = (a[0] & kmask2) | ((t & kmask1) << 4);
+                a[1] = (a[1] & kmask2) | (((t >> 2) & kmask1) << 4);
+                let mut scales = [0i8; 16];
+                for i in 0..16usize {
+                    scales[i] = (a[i >> 2] >> (8 * (i & 3))) as u8 as i8;
+                }
+                let mut is = 0usize;
+                let mut qpos = 0usize;
+                let mut outp = bi * QK_K;
+                let mut m = 1u8;
+                for _ci in 0..2usize {
+                    let mut shift = 0u32;
+                    for _ in 0..4usize {
+                        let dl = d * (scales[is] as i32 - 32) as f32;
+                        is += 1;
+                        for l in 0..16usize {
+                            let mut qv = ((qs[qpos + l] >> shift) & 3) as i8;
+                            if hmask[l] & m == 0 {
+                                qv -= 4;
+                            }
+                            out[outp] = dl * qv as f32;
+                            outp += 1;
+                        }
+                        let dl = d * (scales[is] as i32 - 32) as f32;
+                        is += 1;
+                        for l in 0..16usize {
+                            let mut qv = ((qs[qpos + 16 + l] >> shift) & 3) as i8;
+                            if hmask[16 + l] & m == 0 {
+                                qv -= 4;
+                            }
+                            out[outp] = dl * qv as f32;
+                            outp += 1;
+                        }
+                        shift += 2;
+                        m <<= 1;
+                    }
+                    qpos += 32;
+                }
+            }
+        }
+        GgmlType::Q4_K => {
+            // byte layout: d(half) | dmin(half) | scales[12] | qs[128]
+            for (bi, blk) in src.chunks_exact(Q4_K_BYTES).take(n / QK_K).enumerate() {
+                let d = rd_f16(&blk[0..2]);
+                let dmin = rd_f16(&blk[2..4]);
+                let scales = &blk[4..16];
+                let qs = &blk[16..144];
+                let mut is = 0usize;
+                for ci in 0..4usize {
+                    let qbase = ci * 32;
+                    let (sc, m) = get_scale_min_k4(is, scales);
+                    is += 1;
+                    let d1 = d * sc as f32;
+                    let m1 = dmin * m as f32;
+                    for l in 0..32usize {
+                        out[bi * QK_K + ci * 64 + l] = d1 * (qs[qbase + l] & 0x0f) as f32 - m1;
+                    }
+                    let (sc, m) = get_scale_min_k4(is, scales);
+                    is += 1;
+                    let d2 = d * sc as f32;
+                    let m2 = dmin * m as f32;
+                    for l in 0..32usize {
+                        out[bi * QK_K + ci * 64 + 32 + l] = d2 * (qs[qbase + l] >> 4) as f32 - m2;
+                    }
+                }
+            }
+        }
+        GgmlType::Q5_K => {
+            // byte layout: d(half) | dmin(half) | scales[12] | qh[32] | qs[128]
+            for (bi, blk) in src.chunks_exact(Q5_K_BYTES).take(n / QK_K).enumerate() {
+                let d = rd_f16(&blk[0..2]);
+                let dmin = rd_f16(&blk[2..4]);
+                let scales = &blk[4..16];
+                let qh = &blk[16..48];
+                let qs = &blk[48..176];
+                let mut is = 0usize;
+                let mut u1 = 1u8;
+                let mut u2 = 2u8;
+                for ci in 0..4usize {
+                    let qbase = ci * 32;
+                    let (sc, m) = get_scale_min_k4(is, scales);
+                    is += 1;
+                    let d1 = d * sc as f32;
+                    let m1 = dmin * m as f32;
+                    for l in 0..32usize {
+                        let q = (qs[qbase + l] & 0x0f) as i32 + if qh[l] & u1 != 0 { 16 } else { 0 };
+                        out[bi * QK_K + ci * 64 + l] = d1 * q as f32 - m1;
+                    }
+                    let (sc, m) = get_scale_min_k4(is, scales);
+                    is += 1;
+                    let d2 = d * sc as f32;
+                    let m2 = dmin * m as f32;
+                    for l in 0..32usize {
+                        let q = (qs[qbase + l] >> 4) as i32 + if qh[l] & u2 != 0 { 16 } else { 0 };
+                        out[bi * QK_K + ci * 64 + 32 + l] = d2 * q as f32 - m2;
+                    }
+                    u1 <<= 2;
+                    u2 <<= 2;
+                }
+            }
+        }
+        GgmlType::Q6_K => {
+            // byte layout: ql[128] | qh[64] | scales[16 i8] | d(half)
+            for (bi, blk) in src.chunks_exact(Q6_K_BYTES).take(n / QK_K).enumerate() {
+                let ql = &blk[0..128];
+                let qh = &blk[128..192];
+                let sc = &blk[192..208];
+                let d = rd_f16(&blk[208..210]);
+                for ci in 0..2usize {
+                    let is = ci * 8;
+                    let qbase = ci * 64;
+                    let hbase = ci * 32;
+                    for l in 0..32usize {
+                        let is2 = l / 16;
+                        let q1 = ((ql[qbase + l] & 0x0f | (qh[hbase + l] & 3) << 4) as i8) - 32;
+                        let q2 = ((ql[qbase + l + 32] & 0x0f) | (((qh[hbase + l] >> 2) & 3) << 4)) as i8 - 32;
+                        let q3 = ((ql[qbase + l] >> 4) | (((qh[hbase + l] >> 4) & 3) << 4)) as i8 - 32;
+                        let q4 = ((ql[qbase + l + 32] >> 4) | (((qh[hbase + l] >> 6) & 3) << 4)) as i8 - 32;
+                        out[bi * QK_K + ci * 128 + l] = d * sc[is + is2] as i8 as f32 * q1 as f32;
+                        out[bi * QK_K + ci * 128 + l + 32] = d * sc[is + is2 + 2] as i8 as f32 * q2 as f32;
+                        out[bi * QK_K + ci * 128 + l + 64] = d * sc[is + is2 + 4] as i8 as f32 * q3 as f32;
+                        out[bi * QK_K + ci * 128 + l + 96] = d * sc[is + is2 + 6] as i8 as f32 * q4 as f32;
+                    }
+                }
+            }
+        }
+        GgmlType::Q8_K => {
+            // byte layout: d(f32) | qs[256 i8] | bsums[32] (bsums unused for dequantize)
+            for (bi, blk) in src.chunks_exact(Q8_K_BYTES).take(n / QK_K).enumerate() {
+                let d = rd_f32(&blk[0..4]);
+                let qs = &blk[4..260];
+                for j in 0..QK_K {
+                    out[bi * QK_K + j] = d * qs[j] as f32;
                 }
             }
         }
