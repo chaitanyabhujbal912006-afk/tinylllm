@@ -31,3 +31,19 @@ Re-running this harness on 2026-12-15 (Windows 11, x86-64 AVX2) passes:
 f32 max_abs 6.798e-06, f16 4.531e-06, q8_0 2.383e-07, q4_0 2.346e-07,
 qwen2_f32 5.606e-06 vs llama.cpp at `--atol 1e-4 --rtol 1e-4`; tokenizer
 54/54 identical. See `docs/VERIFICATION.md`.
+
+## 2026-12-17 — K-quant fixture generation in `tools/make_tiny_models.py`
+
+Discrepancy: `AGENT_PROMPTS.md` P2 assumes `tools/make_tiny_models.py` can
+quantize K-quant fixtures via `gguf.quants.quantize`. Verifying against the
+installed `gguf` Python package showed that `gguf.quants.quantize` raises
+`NotImplementedError` for `Q2_K`–`Q6_K` (`quantize_blocks` is only implemented
+for `BF16`, `MXFP4`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `TQ1_0`, `TQ2_0`),
+whereas `gguf.quants.dequantize` supports `Q2_K`–`Q6_K`.
+
+Decision: keep the CI `python-tools` job dependency-free (`numpy` + `gguf`
+only, no `llama-quantize` binary required) by implementing deterministic NumPy
+block packers for `Q2_K`–`Q6_K` in `tools/make_tiny_models.py` and writing the
+256-dim fixtures (`tiny_q2_k.gguf`..`tiny_q6_k.gguf`) with `GGUFWriter`. Both
+`gguf.quants.dequantize` (in `tools/reference_forward.py`) and `llama.cpp`
+consume these fixtures directly.

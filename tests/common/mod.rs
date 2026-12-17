@@ -5,7 +5,8 @@ pub fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
-pub const MODELS: &[&str] = &["f32", "f16", "q8_0", "q4_0", "qwen2_f32"];
+pub const MODELS: &[&str] =
+    &["f32", "f16", "q8_0", "q4_0", "qwen2_f32", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k"];
 
 /// Unique temp path for files a test needs to write.
 pub fn temp_path(tag: &str) -> PathBuf {

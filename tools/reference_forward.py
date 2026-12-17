@@ -16,6 +16,7 @@ import gguf
 from gguf import GGMLQuantizationType as Q
 
 QUANT = {Q.Q8_0, Q.Q4_0}
+QUANT_K = {Q.Q2_K, Q.Q3_K, Q.Q4_K, Q.Q5_K, Q.Q6_K}
 
 
 def q8_roundtrip(x):
@@ -31,6 +32,22 @@ def q8_roundtrip(x):
     inv = np.where(amax != 0, np.float32(127.0) / np.where(amax != 0, amax, 1), np.float32(0)).astype(np.float32)
     q = np.rint(b * inv)
     return (q * d16).astype(np.float32).reshape(shp)
+
+
+def q8k_roundtrip(x):
+    """Quantize to Q8_K super-blocks (f32 scale, signed max, -127/max) and back,
+    replicating ggml's quantize_row_q8_K_ref."""
+    shp = x.shape
+    b = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, 256)
+    idx = np.argmax(np.abs(b), axis=1, keepdims=True)
+    max_val = np.take_along_axis(b, idx, axis=1)
+    nz = max_val != 0
+    safe_max = np.where(nz, max_val, np.float32(1.0))
+    iscale = np.where(nz, np.float32(-127.0) / safe_max, np.float32(0.0)).astype(np.float32)
+    safe_iscale = np.where(nz, iscale, np.float32(1.0))
+    d = np.where(nz, np.float32(1.0) / safe_iscale, np.float32(0.0)).astype(np.float32)
+    q = np.minimum(np.rint(b * iscale), np.float32(127.0))
+    return (q * d).astype(np.float32).reshape(shp)
 
 
 def load(path):
@@ -85,6 +102,8 @@ def forward(cfg, w, tokens):
         arr, ty = w[name]
         if ty in QUANT:
             x = q8_roundtrip(x)
+        elif ty in QUANT_K:
+            x = q8k_roundtrip(x)
         return x @ arr.T
 
     emb, _ = w["token_embd.weight"]

@@ -12,7 +12,7 @@ import numpy as np
 import reference_forward as ref
 
 IDS = [1, 346, 302, 267, 369, 351, 350, 346, 304, 279, 277, 369]
-MODELS = ["f32", "f16", "q8_0", "q4_0", "qwen2_f32"]
+MODELS = ["f32", "f16", "q8_0", "q4_0", "qwen2_f32", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k"]
 
 
 def main():

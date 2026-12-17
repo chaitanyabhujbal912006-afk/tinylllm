@@ -75,3 +75,45 @@ fn k_quant_dot_matches_dequantized_reference() {
         assert!((got - want).abs() <= tol, "{}/{}: got {got:.6e} want {want:.6e}", v.name, v.kind);
     }
 }
+
+#[test]
+fn k_quant_fixture_rows_match_scalar_and_avx2() {
+    use tinyllm::gguf::GgufFile;
+    use tinyllm::quant::{
+        dot_q2_k_q8_k_scalar, dot_q3_k_q8_k_scalar, dot_q4_k_q8_k_scalar, dot_q5_k_q8_k_scalar,
+        dot_q6_k_q8_k_scalar,
+    };
+    for name in ["q2_k", "q3_k", "q4_k", "q5_k", "q6_k"] {
+        let path = format!("{}/tests/fixtures/tiny_{name}.gguf", env!("CARGO_MANIFEST_DIR"));
+        let g = GgufFile::open(&path).unwrap();
+        for t in &g.header.tensors {
+            let ty = t.ggml_type().unwrap();
+            if !matches!(
+                ty,
+                GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+            ) {
+                continue;
+            }
+            let cols = t.dims[0] as usize;
+            let rows = t.dims[1] as usize;
+            let rb = ty.row_bytes(cols);
+            let nb = cols / QK_K;
+            let data = g.tensor_bytes(t).unwrap();
+            let act: Vec<f32> = (0..cols).map(|i| ((i * 53 + rows) % 199) as f32 * 0.03 - 3.0).collect();
+            let mut xq = vec![0u8; nb * Q8_K_BYTES];
+            quantize_q8_k(&act, &mut xq);
+            for r in 0..rows {
+                let wr = &data[r * rb..(r + 1) * rb];
+                let (s, d) = match ty {
+                    GgmlType::Q2_K => (dot_q2_k_q8_k_scalar(wr, &xq, nb), dot_q2_k_q8_k(wr, &xq, nb)),
+                    GgmlType::Q3_K => (dot_q3_k_q8_k_scalar(wr, &xq, nb), dot_q3_k_q8_k(wr, &xq, nb)),
+                    GgmlType::Q4_K => (dot_q4_k_q8_k_scalar(wr, &xq, nb), dot_q4_k_q8_k(wr, &xq, nb)),
+                    GgmlType::Q5_K => (dot_q5_k_q8_k_scalar(wr, &xq, nb), dot_q5_k_q8_k(wr, &xq, nb)),
+                    GgmlType::Q6_K => (dot_q6_k_q8_k_scalar(wr, &xq, nb), dot_q6_k_q8_k(wr, &xq, nb)),
+                    _ => unreachable!(),
+                };
+                assert!((s - d).abs() <= 1e-5, "{name} {} row {r}: scalar={s} avx2={d}", t.name);
+            }
+        }
+    }
+}
