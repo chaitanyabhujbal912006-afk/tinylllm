@@ -82,10 +82,6 @@ pub fn matvec(out: &mut [f32], w: &WeightView, act: &Act) {
     let quantized = matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q8_0);
     let k_quant =
         matches!(w.ty, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K);
-    let k_quant = matches!(
-        w.ty,
-        GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
-    );
     assert!(!quantized || act.has_q8, "quantized weights need a 32-aligned activation");
     assert!(!k_quant || act.has_q8k, "K-quant weights need a 256-aligned Q8_K activation");
     let rb = w.ty.row_bytes(w.cols);
@@ -162,10 +158,6 @@ pub fn matmat(out: &mut [f32], w: &WeightView, acts: &[Act], scratch: &mut Vec<f
     let quantized = matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q8_0);
     let k_quant =
         matches!(w.ty, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K);
-    let k_quant = matches!(
-        w.ty,
-        GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
-    );
     for a in acts {
         assert_eq!(a.x.len(), w.cols, "activation length must equal weight cols");
         assert!(!quantized || a.has_q8, "quantized weights need a 32-aligned activation");
