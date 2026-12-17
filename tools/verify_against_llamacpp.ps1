@@ -30,7 +30,7 @@ python tools\make_tiny_models.py "$Out\fixtures" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'fixture generation failed' }
 
 $fail = 0
-foreach ($m in @('f32','f16','q8_0','q4_0','qwen2_f32')) {
+foreach ($m in @('f32','f16','q8_0','q4_0','qwen2_f32','q2_k','q3_k','q4_k','q5_k','q6_k')) {
     $model = "$Out\fixtures\tiny_$m.gguf"
     $rs = & .\target\release\tinyllm.exe logits $model --ids $Ids --all
     [IO.File]::WriteAllText("$Out\rs_$m.json", ($rs -join "`n"))

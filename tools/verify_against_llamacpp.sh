@@ -20,7 +20,7 @@ echo "== regenerating fixtures with the official gguf writer"
 python3 tools/make_tiny_models.py "$OUT/fixtures" >/dev/null
 
 fail=0
-for m in f32 f16 q8_0 q4_0 qwen2_f32; do
+for m in f32 f16 q8_0 q4_0 qwen2_f32 q2_k q3_k q4_k q5_k q6_k; do
   model="$OUT/fixtures/tiny_$m.gguf"
   ./target/release/tinyllm logits "$model" --ids "$IDS" --all > "$OUT/rs_$m.json"
   python3 tools/reference_forward.py "$model" --ids "$IDS" --out "$OUT/np_$m.json"
