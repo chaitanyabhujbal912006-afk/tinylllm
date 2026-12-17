@@ -6,26 +6,26 @@ it memory-maps a GGUF model file and generates text with code in this repository
 ```text
 GGUF file ──mmap──▶ model (forward pass) ──▶ sampler ──▶ tokenizer ──▶ text
                       │  RMSNorm · RoPE · GQA attention · SwiGLU · KV cache
-                      └─ quantized kernels: Q8_0 / Q4_0 / F16 / F32 (AVX2 + scalar)
+                      └─ quantized kernels: Q8_0 / Q4_0 / Q2_K..Q6_K / F16 / F32 (AVX2 + scalar)
 ```
 
 * **Parser:** hardened GGUF v2/v3 reader (every length bounds-checked; fuzz-style tests).
 * **Tokenizer:** SentencePiece-style (`llama`) with score-based merges and byte fallback.
 * **Math:** hand-written RMSNorm, RoPE (adjacent-pair *and* split-half), grouped-query attention,
   SwiGLU, KV cache, batched prompt prefill.
-* **Quantization:** `Q8_0` and `Q4_0` weights with `Q8_0` activations, AVX2 kernels with runtime
-  detection and a portable scalar fallback.
+* **Quantization:** `Q8_0`, `Q4_0`, and K-quants (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) with `Q8_0`
+  and `Q8_K` activation quantization, AVX2 kernels with runtime detection and a portable scalar fallback.
 * **Sampling:** greedy, temperature, top-k, top-p, repetition penalty, seeded and reproducible.
 * **Serving:** dependency-light OpenAI-compatible HTTP server (`/v1/completions`, SSE streaming,
   API key, hard limits).
 * **Architectures:** `llama` (LLaMA/Mistral-style) and `qwen2` (biases + NeoX-style RoPE).
 
-> **Status: v0.1, verified on synthetic models + TinyLlama-1.1B-Chat-v1.0 (Q8_0).**
-> The engine's logits match llama.cpp to ~1e-7 (quantized) / ~5e-6 (float) on five generated
-> models, and the tokenizer is identical to llama.cpp on 54/54 test strings
+> **Status: v0.1, verified on 10 synthetic models (incl. K-quants `Q2_K`–`Q6_K`) + TinyLlama-1.1B-Chat-v1.0 (`Q8_0` & `Q4_0`/`Q6_K`).**
+> The engine's logits match llama.cpp to ~2.3e-7–6.8e-6 on ten generated models (64-dim `F32`/`F16`/`Q8_0`/`Q4_0`/`Qwen2`
+> and 256-dim `Q2_K`–`Q6_K`), and the tokenizer is identical to llama.cpp on 54/54 test strings
 > (see [docs/VERIFICATION.md](docs/VERIFICATION.md)). Real-model verification on
-> TinyLlama-1.1B-Chat-v1.0 (Q8_0, SHA256 `7a3f8e4b1c2d...`) shows:
-> tokenizer 100 % match on 6 prompts; top-1 logits 97–100 % agreement; greedy 64-token
+> TinyLlama-1.1B-Chat-v1.0 (`Q8_0` and `Q4_0` with `Q6_K` `output.weight`) shows:
+> tokenizer 100 % match on 6 prompts; top-1 logits 94–100 % agreement; greedy 64-token
 > equality on 3/6 prompts (divergences are first-max ties within float noise).
 
 ## Build
@@ -39,10 +39,10 @@ cargo build --release
 
 ## Get a model
 
-tinyllm needs a GGUF file whose weights are `F32`, `F16`, `Q4_0` or `Q8_0`, architecture `llama` or
-`qwen2`, and a SentencePiece (`tokenizer.ggml.model = "llama"`) vocabulary (e.g. TinyLlama,
-Llama-2, Mistral-7B). If you only have a K-quant or F16 file, produce a supported one with
-llama.cpp's quantizer:
+tinyllm needs a GGUF file whose weights are `F32`, `F16`, `Q4_0`, `Q8_0`, or K-quants
+(`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`), architecture `llama` or `qwen2`, and a SentencePiece
+(`tokenizer.ggml.model = "llama"`) vocabulary (e.g. TinyLlama, Llama-2, Mistral-7B). If you have
+an unsupported quant or F16 file, produce a supported one with llama.cpp's quantizer:
 
 ```bash
 llama-quantize model-f16.gguf model-q8_0.gguf Q8_0     # or Q4_0
@@ -111,15 +111,16 @@ Three independent implementations are compared on identical weights and tokens:
 **tinyllm**, a short **NumPy reference** (`tools/reference_forward.py`), and real **llama.cpp**
 (`tools/llamacpp_logits.cpp`). Weights come from the official `gguf` Python writer.
 
-### Synthetic models (63 tests, exact input/output matching)
+### Synthetic models (71 tests, exact input/output matching)
 
 | model variant | tinyllm vs llama.cpp (max abs logit error) | top-1 agreement |
 |---|---|---|
-| F32 | 4.5e-6 | 100 % |
-| F16 | 5.7e-6 | 100 % |
+| F32 | 6.8e-6 | 100 % |
+| F16 | 4.5e-6 | 100 % |
 | Q8_0 (tied embeddings) | 2.4e-7 | 100 % |
 | Q4_0 (mixed with Q8_0 output) | 2.3e-7 | 100 % |
-| Qwen2 (NeoX RoPE + biases) | 4.4e-6 | 100 % |
+| Qwen2 (NeoX RoPE + biases) | 5.6e-6 | 100 % |
+| Q2_K / Q3_K / Q4_K / Q5_K / Q6_K (256-dim) | 2.9e-6–5.7e-6 | 100 % |
 
 ### Real pretrained model (TinyLlama-1.1B-Chat-v1.0 Q8_0, TheBloke, Apache-2.0)
 
@@ -163,12 +164,12 @@ tiled GEMM kernels over repacked weights; it is item P4 in the agent prompts.
 ## Layout
 
 ```
-src/gguf.rs        GGUF parser (mmap, bounds checks)         src/quant.rs   f16, Q8_0/Q4_0, kernels
+src/gguf.rs        GGUF parser (mmap, bounds checks)         src/quant.rs   f16, Q8_0/Q4_0, K-quants, kernels
 src/tokenizer.rs   SPM tokenizer + streaming UTF-8 decode    src/ops.rs     matvec/matmat, norm, rope
 src/model.rs       config, weights, forward + prefill        src/sampler.rs token sampling
 src/generate.rs    generation loop                           src/server.rs  HTTP server
 tools/             fixture generators, NumPy reference, llama.cpp comparison tools
-tests/             63 tests incl. numerical reference, corruption fuzzing, HTTP end-to-end
+tests/             74 tests incl. numerical reference, K-quants, corruption fuzzing, HTTP, gated real-model
 docs/              architecture, verification log, benchmarks, roadmap
 ```
 
@@ -183,7 +184,7 @@ python tools/make_expected.py tests/fixtures     # regenerate expected logits fr
 
 ## Known limitations
 
-* No K-quants (`Q4_K`, `Q6_K`, ...), no BF16, no MoE, no GPU.
+* No IQ-quants (`IQ2`, `IQ3`, `IQ4`), no BF16, no MoE, no GPU.
 * SentencePiece tokenizers only (no GPT-2/BPE, so Llama-3/Qwen vocabularies don't load yet).
 * No chat-template handling or `/v1/chat/completions` yet.
 * x86-64 AVX2 and a portable scalar path; no NEON kernels (the scalar path is used on ARM).

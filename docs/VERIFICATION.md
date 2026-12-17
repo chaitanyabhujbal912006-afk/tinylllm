@@ -26,6 +26,16 @@ is also validated against the canonical file producer): 64-dim, 2 layers, 4 quer
 | `tiny_q4_0` | Q4_0 kernels + Q8_0 output (mixed types) | 2.3e-7 | 2.1e-6 |
 | `tiny_qwen2_f32` | `qwen2` arch: split-half RoPE + q/k/v biases | 4.4e-6 | 4.8e-6 |
 
+### Synthetic 256-dim K-quant models (`tools/verify_against_llamacpp.ps1`, 18 positions each, 2026-12-17)
+
+| variant | what it exercises | tinyllm vs llama.cpp | tinyllm vs NumPy |
+|---|---|---|---|
+| `tiny_q2_k` | Q2_K body + Q6_K output, Q8_K activations | 2.9e-6 | 5.2e-6 |
+| `tiny_q3_k` | Q3_K body + Q6_K output, Q8_K activations | 2.9e-6 | 6.7e-6 |
+| `tiny_q4_k` | Q4_K body + Q6_K output (`Q4_K_M`-style mix) | 4.8e-6 | 7.2e-6 |
+| `tiny_q5_k` | Q5_K body + Q6_K output, Q8_K activations | 3.8e-6 | 6.7e-6 |
+| `tiny_q6_k` | Q6_K weights + Q6_K output, Q8_K activations | 5.7e-6 | 6.9e-6 |
+
 Top-1 token agreement: 100 % on every position of every variant; cosine similarity 1.00000000.
 (Float differences of ~1e-6 are summation-order noise; the quantized kernels agree with llama.cpp
 to float printing precision because they do the same integer arithmetic.)
@@ -77,11 +87,14 @@ $ tinyllm gen models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf -p "Once upon a time in 
 Once upon a time in a magical forest there was a girl named Lily. Lily was very kind hearted and she loved to help people. One day, Lily had a dream that she was a fairy. She was flying through the clouds, playing with the flowers and dancing with the trees. She landed in a beautiful castle in the middle of a big forest. She saw a dragon flying over the castle, and the dragon said to her, "Lily, you are very pretty and kind, but you are not a fairy. You need to be careful." Lily was frightened and ran away from the castle. She heard a
 ```
 
-## Automated tests (cargo test, 63 + 3 = 66 tests)
+## Automated tests (cargo test, 71 + 3 = 74 tests)
 
-* `tests/reference.rs`: logits for all five variants vs committed NumPy-generated expectations
-  (1e-4); incremental decode == full recompute (causality + KV cache); tied embeddings;
-  **batched prefill == token-by-token** including chunk boundaries and continuation.
+* `tests/reference.rs`: logits for all ten variants (five 64-dim + five 256-dim K-quants) vs committed
+  NumPy-generated expectations (1e-4); incremental decode == full recompute (causality + KV cache);
+  tied embeddings; **batched prefill == token-by-token** including chunk boundaries and continuation.
+* `tests/k_quant.rs`: 20 hand-crafted `Q2_K`–`Q6_K` blocks dequantized vs `gguf.quants.dequantize`
+  (`max_abs = 0.000e0`); K-quant `dot_q*_k_q8_k` vs dequantized reference; all K-quant rows in the
+  five K-quant fixtures checked scalar vs AVX2 (`<= 1e-5`).
 * `tests/gguf_files.rs`: parse real fixtures; every truncation; 3 000 random header corruptions;
   150 corrupted files through the full loader; truncated tensor data.
 * `tests/generation.rs`: determinism, seed reproducibility, streaming == decode, context limits, cancel.
@@ -90,38 +103,48 @@ Once upon a time in a magical forest there was a girl named Lily. Lily was very 
 * `tests/real_model.rs` (gated by `TINYLLM_TEST_MODEL` env var): tokenizer round-trip 20 strings,
   logits top-10 match committed llama.cpp values (1e-3), greedy 16 tokens match committed ids.
 * Unit tests: f16 conversion exhaustive over all 65 536 values vs the `half` crate; kernel parity
-  (scalar vs AVX2 vs dequantized reference, incl. worst-case saturation); tokenizer; sampler statistics.
+  (scalar vs AVX2 vs dequantized reference for `Q8_0`/`Q4_0` and `Q2_K`–`Q6_K`, incl. worst-case saturation);
+  `Q8_K` quantization round-trip and tie-rounding; tokenizer; sampler statistics.
 
-### Re-run 2026-12-15 (after the ggml-matching quantizer/ops changes)
+### Re-run 2026-12-17 (after K-quant kernels and 256-dim fixtures)
 
-Commands (Windows 11, x86-64 AVX2), all exit 0:
+Commands (Windows 11, x86-64 AVX2, Intel Core i7-13620H), all exit 0:
 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test --release
+cargo test --release                                              # 71 non-gated passed (+ 3 gated skipped)
 $env:TINYLLM_TEST_MODEL="models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf"
-cargo test --test real_model --release   # gated: 3 passed; logits max_abs_err vs committed top-10 = 4.7e-05
-$env:LLAMACPP_DIR="C:\projects\llama.cpp"  # synthetic harness, tools/verify_against_llamacpp.ps1
+cargo test --test real_model --release                            # gated: 3 passed; max_abs_err = 4.7e-05
+$env:LLAMACPP_DIR="C:\projects\llama.cpp"
+.\tools\verify_against_llamacpp.ps1                               # all 10 models <= 7.2e-06; tokenizer 54/54
 ```
 
-Synthetic harness vs llama.cpp (`--atol 1e-4 --rtol 1e-4`): f32 max_abs 6.798e-06,
-f16 4.531e-06, q8_0 2.383e-07, q4_0 2.346e-07, qwen2_f32 5.606e-06; tokenizer 54/54 identical.
+### Real-model Q4_0 + Q6_K check (2026-12-17, `tinyllama-1.1b-chat-v1.0.Q4_0.gguf`)
 
-Near-boundary check (model ctx=2048): 2044-token prompt (BOS + token 100 repeated 2043 times),
-last-position logits vs llama.cpp at ctx 2048 — no failure in either engine; top-1 agrees
-(token 5440), cosine 0.99979291, max_abs 0.435 (the known Q8_0 amplification gap below).
+`models/tinyllama-1.1b-chat-v1.0.Q4_0.gguf` (155 `Q4_0`, 45 `F32`, 1 `Q6_K` `output.weight`) now loads and runs end-to-end against `llama.cpp` (`ead0e29`, 4 threads):
+* Tokenizer: 100 % match on all 6 prompts.
+* Top-1 logit agreement: `100.00%` (english, code, numbers), `99.03%` (long300), `96.30%` (special), `93.62%` (nonascii).
+* Greedy 64-token ids: `64/64` identical on `code`, `long300`, `numbers`; tie-breaks on `english` (idx 33, gap `1.18e-2`), `nonascii` (idx 18, gap `1.05e-2`), and `special` (idx 11, gap `6.69e-2`).
+* Max abs logit error: `0.267–0.814` (known Q8_0/Q8_K activation-quantization amplification of sub-ulp float differences).
+
+Sanity generation (`tinyllm gen models/tinyllama-1.1b-chat-v1.0.Q4_0.gguf -p "The capital of France is" -n 48 --temp 0 --stats`):
+```text
+The capital of France is Paris.
+2. The capital of Spain is Madrid.
+3. The capital of Italy is Rome.
+4. The capital of the United Kingdom is London.
+5. The capital of Canada is Ottawa
+prompt: 6 tokens, 12.7 tok/s | generated: 48 tokens, 15.7 tok/s | kernels: avx2 | threads: 16
+```
 
 ## NOT verified (be honest about this)
 
 * Long-context behaviour beyond 2048: positions >= 2048 (context shift / sliding) are not implemented.
-  Near-boundary behaviour at 2044 tokens is checked (previous section); beyond-boundary is not.
-* TheBloke Q4_0 file (`tinyllama-1.1b-chat-v1.0.Q4_0.gguf`) does not load — measured 2026-12-15:
-  `output.weight` is Q6_K while tinyllm supports F32/F16/Q4_0/Q8_0 only; every other tensor in that
-  file is Q4_0/F32. Q6_K support is an unimplemented gap; Q4_0 kernels are verified on synthetic fixtures.
-* RoPE scaling variants (`rope_freqs.weight` / Llama-3 factors are loaded but untested) and models > 1B parameters.
+  Near-boundary behaviour at 2044 tokens is checked (2026-12-15); beyond-boundary is not.
+* Full real pretrained `Q4_K_M` checkpoint (all layers K-quantized): `Q2_K`–`Q6_K` are verified on 256-dim synthetic models (`<= 5.7e-6` vs `llama.cpp`) and `Q6_K` `output.weight` is verified on real `TinyLlama Q4_0`.
+* RoPE scaling variants (`rope_freqs.weight` / Llama-3 factors are loaded but untested) and models > 1.1B parameters.
 * The scalar fallback is tested on x86 only through direct kernel tests; ARM hardware was not available.
-* K-quants, BPE tokenizers, and chat templates are not implemented.
-* Real-model Q8_0 logits tolerance not tightened to 1e-3 (requires bitwise op-order replication beyond
-  reasonable scope for v0.1); documented as known gap.
+* BPE tokenizers and chat templates are not implemented.
+* Real-model Q8_0/Q4_0/Q6_K logits tolerance not tightened to 1e-3 (Q8_0/Q8_K activation quantization amplifies sub-ulp float noise on near-tie blocks); documented as known gap.
 

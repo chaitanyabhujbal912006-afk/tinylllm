@@ -24,8 +24,8 @@ flowchart LR
 | module | responsibility | notes |
 |---|---|---|
 | `gguf` | parse header, metadata, tensor table; mmap tensor bytes | all lengths capped and bounds-checked; unsupported tensor types are listed by `info` but refused by the loader |
-| `quant` | f16 conversion, Q8_0/Q4_0 layouts, activation quantization, dot kernels | scalar reference + AVX2/FMA/F16C kernels chosen at runtime; 4-row kernels |
-| `ops` | `matvec`, `matmat`, RMSNorm, softmax, SiLU, RoPE | rayon over output rows |
+| `quant` | f16 conversion, `Q8_0`/`Q4_0` & K-quants (`Q2_K`–`Q6_K`, `Q8_K`), activation quantization, dot kernels | scalar reference + AVX2/FMA/F16C kernels chosen at runtime; 4-row `Q8_0`/`Q4_0` kernels |
+| `ops` | `matvec`, `matmat`, RMSNorm, softmax, SiLU, RoPE | `Act` holds `Q8_0` and/or `Q8_K` quantized activations; rayon over output rows |
 | `model` | `Config`, weight binding + shape validation, `Session` (forward, prefill) | `llama` + `qwen2`; dense only |
 | `tokenizer` | SentencePiece-style encode/decode, special tokens, byte fallback | mirrors llama.cpp's SPM algorithm incl. space-prefix rules |
 | `sampler` | repetition penalty, temperature, top-k, top-p, greedy | xorshift64* PRNG, seedable |
@@ -50,9 +50,17 @@ After the last layer: `rmsnorm(output_norm)` → `output.weight` (or tied `token
 
 * `Q8_0`: 34-byte block = f16 scale + 32 × i8. `Q4_0`: 18-byte block = f16 scale + 16 nibble bytes
   (element j = low nibble of byte j, element j+16 = high nibble; value = scale × (nibble − 8)).
-* Weights stay quantized in the mmap. Each activation vector is quantized to Q8_0 once and the dot
-  product is an **integer** dot per block, scaled by `d_w × d_x` — the same arithmetic as ggml, which
-  is why results match llama.cpp to ~1e-7.
+* Weights stay quantized in the mmap. Each activation vector is quantized once per required format
+  (`Q8_0` for `Q8_0`/`Q4_0` weights, `Q8_K` for K-quants) and the dot product is an **integer** dot
+  per block, scaled by `d_w × d_x` — the same arithmetic as ggml, which is why results match llama.cpp
+  to ~1e-7..5e-6.
+* **K-quants (`QK_K = 256` elements per super-block, row length multiple of 256):**
+  * `Q2_K` (84 B): 16 B nibble-packed 4-bit scale/min pairs | 64 B packed 2-bit quants | `f16 d` | `f16 dmin`.
+  * `Q3_K` (110 B): 32 B high-bit mask | 64 B low 2-bit quants | 12 B packed 6-bit scales | `f16 d`.
+  * `Q4_K` (144 B): `f16 d` | `f16 dmin` | 12 B packed 6-bit scales/mins | 128 B nibble-packed 4-bit quants.
+  * `Q5_K` (176 B): `f16 d` | `f16 dmin` | 12 B packed 6-bit scales/mins | 32 B high-bit mask | 128 B low 4-bit quants.
+  * `Q6_K` (210 B): 128 B low 4-bit quants | 64 B high 2-bit quants | 16 B signed `i8` scales | `f16 d`.
+  * `Q8_K` (292 B, activation format): `f32 d` (`-max / 127`) | 256 × `i8` quants | 16 × `i16` 16-element partial sums (`bsums`) used to fold K-quant `dmin` / `-32` offsets directly.
 * AVX2 kernel trick: `maddubs` needs unsigned × signed, so use `|w|` and `x·sign(w)`; no i16
   saturation is possible because |w| ≤ 128 and |x| ≤ 127 (covered by a test at the extremes).
 

@@ -49,4 +49,29 @@ cargo run --release --example kernel_bench
 ## Not measured
 
 Multi-thread scaling, large models (memory bandwidth dominates there), long contexts, ARM, GPUs,
-and real checkpoints. Prompt P4 in `AGENT_PROMPTS.md` covers these.
+and real checkpoints (beyond the single TinyLlama measurement below). Prompt P4 in `AGENT_PROMPTS.md`
+covers performance optimizations for both `Q4_0`/`Q8_0` and K-quants.
+
+## K-quant & Windows laptop benchmarks (2026-12-17)
+
+* Machine: Windows 11, **13th Gen Intel Core i7-13620H** (10 cores / 16 logical processors), x86-64 AVX2/FMA/F16C.
+* `llama-bench`: `ggml-org/llama.cpp` commit `ead0e29`, MSVC 19.44, AVX2 build.
+* Synthetic 124.7M-parameter models (`make_bench_model.py`, `Q4_K_M` quantized from `f16` via `llama-quantize`, 75.59 MiB) at 1 thread, best of 5 (`tinyllm bench`) vs mean of 5 (`llama-bench`):
+
+| model | metric | tinyllm | llama.cpp | ratio |
+|---|---|---|---|---|
+| `Q4_K_M` (125M, 1T) | prefill (`pp64`) | 73.1 | 264.5 | 0.28 |
+| `Q4_K_M` (125M, 1T) | decode (`tg64`) | 42.5 | 79.4 | 0.54 |
+| `Q8_0` (125M, 1T) | prefill (`pp64`) | 83.2 | 155.5 | 0.54 |
+| `Q8_0` (125M, 1T) | decode (`tg64`) | 36.8 | 58.7 | 0.63 |
+| `Q4_0` (125M, 1T) | prefill (`pp64`) | 68.0 | 191.1 | 0.36 |
+| `Q4_0` (125M, 1T) | decode (`tg64`) | 39.1 | 84.7 | 0.46 |
+
+* Real pretrained model (`models/tinyllama-1.1b-chat-v1.0.Q4_0.gguf`, 606.53 MiB, `Q4_0` body + `Q6_K` `output.weight`), 4 threads, best/mean of 3:
+
+| model | metric | tinyllm | llama.cpp | ratio |
+|---|---|---|---|---|
+| TinyLlama-1.1B `Q4_0`/`Q6_K` (4T) | prefill (`pp64`) | 14.3 | 46.4 | 0.31 |
+| TinyLlama-1.1B `Q4_0`/`Q6_K` (4T) | decode (`tg64`) | 10.7 | 25.4 | 0.42 |
+
+Note: K-quant kernels (`Q2_K`–`Q6_K`) currently use single-row AVX2 dot products without 4-row interleaving or weight repacking; closing that gap is part of P4.
