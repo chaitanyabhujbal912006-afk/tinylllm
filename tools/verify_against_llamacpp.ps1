@@ -46,6 +46,6 @@ foreach ($m in @('f32','f16','q8_0','q4_0','qwen2_f32','q2_k','q3_k','q4_k','q5_
 }
 
 Write-Host '== tokenizer'
-python tools\compare_tokenizer.py "$Out\fixtures\tiny_f32.gguf" .\target\release\tinyllm.exe "$BinDir\llama-tokenize.exe"
+python tools\compare_tokenizer.py "$Out\fixtures\tiny_f32.gguf" .\target\release\tinyllm.exe "$BinDir\llama-tokenize.exe" --bpe-suite
 if ($LASTEXITCODE -ne 0) { $fail = 1 }
 exit $fail

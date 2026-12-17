@@ -31,5 +31,5 @@ done
 
 echo "== tokenizer"
 python3 tools/compare_tokenizer.py "$OUT/fixtures/tiny_f32.gguf" ./target/release/tinyllm \
-    "$LLAMACPP_DIR/build/bin/llama-tokenize" || fail=1
+    "$LLAMACPP_DIR/build/bin/llama-tokenize" --bpe-suite || fail=1
 exit $fail

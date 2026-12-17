@@ -245,6 +245,57 @@ def build_vocab():
     return tokens, scores, types
 
 
+def gpt2_bytes_to_unicode():
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAC + 1)) + list(range(0xAE, 0xFF + 1))
+    cs = list(bs)
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {b: chr(c) for b, c in zip(bs, cs)}
+
+
+def build_bpe_vocab():
+    b2u = gpt2_bytes_to_unicode()
+    sp = b2u[ord(" ")]
+    nl = b2u[ord("\n")]
+    tokens = ["<|unk|>", "<|begin_of_text|>", "<|eot_id|>", "<|im_start|>", "<|im_end|>"]
+    types = [2, 3, 3, 3, 3]
+    seen = set(tokens)
+    for b in range(256):
+        ch = b2u[b]
+        seen.add(ch)
+        tokens.append(ch)
+        types.append(1)
+
+    pair_specs = [
+        ("t", "h"), ("th", "e"), (sp, "t"), (sp + "t", "he"),
+        ("i", "n"), ("in", "g"), ("e", "r"), ("a", "n"), ("an", "d"),
+        (sp, "a"), (sp + "a", "nd"), (sp, "i"), (sp + "i", "n"),
+        ("h", "e"), ("l", "l"), ("he", "ll"), ("hell", "o"),
+        (sp, "h"), (sp + "h", "e"), (sp + "he", "ll"), (sp + "hell", "o"),
+        ("w", "o"), ("r", "l"), ("wo", "rl"), ("worl", "d"),
+        (sp, "w"), (sp + "w", "o"), (sp + "wo", "rl"), (sp + "worl", "d"),
+        ("f", "o"), ("fo", "o"), (sp, "f"), (sp + "f", "o"), (sp + "fo", "o"),
+        ("b", "a"), ("ba", "r"), ("'", "s"), ("'", "t"), ("'", "m"),
+        ("'", "R"), ("'R", "E"), ("'", "r"), ("'r", "e"),
+        ("1", "2"), ("12", "3"), (sp, sp), (nl, nl),
+        ("=", "="), ("!", "="), ("-", ">"), ("/", "/"),
+        (b2u[0xC3], b2u[0xA9]),  # UTF-8 'é'
+    ]
+    merges = []
+    for left, right in pair_specs:
+        merges.append(f"{left} {right}")
+        merged = left + right
+        if merged not in seen:
+            seen.add(merged)
+            tokens.append(merged)
+            types.append(1)
+    return tokens, types, merges
+
+
 def make_weights(rng, cfg, vocab, biases):
     d, h, kv, hd, ff, L = cfg["dim"], cfg["heads"], cfg["kv"], cfg["head_dim"], cfg["ffn"], cfg["layers"]
     r = lambda *s, sc=0.12: (rng.standard_normal(s) * sc).astype(np.float32)
@@ -272,7 +323,10 @@ def make_weights(rng, cfg, vocab, biases):
     return w
 
 
-def write_model(path, arch, cfg, weights, mat_type, out_type, tied, tokens, scores, types):
+def write_model(
+    path, arch, cfg, weights, mat_type, out_type, tied, tokens, scores, types,
+    tok_model="llama", bpe_pre=None, merges=None,
+):
     w = gguf.GGUFWriter(path, arch)
     w.add_name(f"tiny-{arch}-{mat_type.name.lower()}")
     w.add_context_length(cfg["ctx"])
@@ -285,15 +339,26 @@ def write_model(path, arch, cfg, weights, mat_type, out_type, tied, tokens, scor
     w.add_rope_freq_base(10000.0)
     w.add_rope_dimension_count(cfg["head_dim"])
     w.add_file_type(0)
-    w.add_tokenizer_model("llama")
+    w.add_tokenizer_model(tok_model)
     w.add_token_list(tokens)
-    w.add_token_scores(scores)
-    w.add_token_types(types)
-    w.add_bos_token_id(1)
-    w.add_eos_token_id(2)
-    w.add_unk_token_id(0)
-    w.add_add_bos_token(True)
-    w.add_add_space_prefix(True)
+    if tok_model == "gpt2":
+        pre = bpe_pre or "llama-bpe"
+        w.add_tokenizer_pre(pre)
+        w.add_token_types(types)
+        w.add_token_merges(merges or [])
+        w.add_bos_token_id(1)
+        w.add_eos_token_id(2)
+        w.add_unk_token_id(0)
+        w.add_add_bos_token(pre in ("llama3", "llama-v3", "llama-bpe"))
+        w.add_add_eos_token(False)
+    else:
+        w.add_token_scores(scores)
+        w.add_token_types(types)
+        w.add_bos_token_id(1)
+        w.add_eos_token_id(2)
+        w.add_unk_token_id(0)
+        w.add_add_bos_token(True)
+        w.add_add_space_prefix(True)
     for name, arr in weights.items():
         if name == "output.weight" and tied:
             continue
@@ -339,6 +404,16 @@ def main():
         weights = make_weights(rng, c, len(tokens), biases)
         write_model(os.path.join(a.outdir, fname), arch, c, weights, mt, ot, tied, tokens, scores, types)
         print("wrote", fname, os.path.getsize(os.path.join(a.outdir, fname)), "bytes; vocab", len(tokens))
+
+    bpe_tokens, bpe_types, bpe_merges = build_bpe_vocab()
+    for fname, pre in [("tiny_bpe.gguf", "llama-bpe")]:
+        rng = np.random.default_rng(a.seed + 20)
+        weights = make_weights(rng, cfg, len(bpe_tokens), False)
+        write_model(
+            os.path.join(a.outdir, fname), "llama", cfg, weights, Q.F32, Q.F32, False,
+            bpe_tokens, None, bpe_types, tok_model="gpt2", bpe_pre=pre, merges=bpe_merges,
+        )
+        print("wrote", fname, os.path.getsize(os.path.join(a.outdir, fname)), "bytes; vocab", len(bpe_tokens))
 
 
 if __name__ == "__main__":

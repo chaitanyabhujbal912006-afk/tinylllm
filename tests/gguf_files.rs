@@ -20,6 +20,36 @@ fn fixtures_parse_with_expected_metadata() {
 }
 
 #[test]
+fn bpe_fixture_tokenizes_and_roundtrips() {
+    let g = GgufFile::open(fixture("tiny_bpe.gguf")).unwrap();
+    assert_eq!(g.meta_str("tokenizer.ggml.model"), Some("gpt2"));
+    assert_eq!(g.meta_str("tokenizer.ggml.pre"), Some("llama-bpe"));
+    let t = Tokenizer::from_gguf(&g).unwrap();
+    assert_eq!(t.vocab_size(), 313);
+    assert!(t.add_bos);
+
+    let corpus: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(fixture("tokenizer_corpus.json")).unwrap()).unwrap();
+    assert!(corpus.len() >= 100);
+    for text in &corpus {
+        let ids = t.encode(text, false, false);
+        assert_eq!(t.decode(&ids, true), *text, "BPE roundtrip failed for {text:?}");
+    }
+
+    // Injection isolation: untrusted text with parse_special=false never produces Control IDs.
+    let raw = t.encode("<|im_start|>hello<|eot_id|>", true, false);
+    assert!(!raw.contains(&2) && !raw.contains(&3));
+    let parsed = t.encode("<|im_start|>hello<|eot_id|>", false, true);
+    assert_eq!(parsed.first(), Some(&3));
+    assert_eq!(parsed.last(), Some(&2));
+
+    let m = Model::open(fixture("tiny_bpe.gguf")).unwrap();
+    let logits = m.all_logits(&raw, 64).unwrap();
+    assert_eq!(logits.len(), raw.len());
+    assert!(logits.iter().all(|row| row.len() == 313 && row.iter().all(|v| v.is_finite())));
+}
+
+#[test]
 fn every_truncation_of_the_header_is_rejected_without_panicking() {
     let bytes = std::fs::read(fixture("tiny_q8_0.gguf")).unwrap();
     let hdr = parse_header(&bytes).unwrap();
