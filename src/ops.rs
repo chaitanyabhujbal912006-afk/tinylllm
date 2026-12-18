@@ -2,9 +2,10 @@
 
 use crate::gguf::GgmlType;
 use crate::quant::{
-    dequantize_row, dot2x4_q4_0_q8_0, dot2x4_q8_0_q8_0, dot4_q4_0_q8_0, dot4_q8_0_q8_0, dot_f16_f32,
-    dot_f32_bytes, dot_q2_k_q8_k, dot_q3_k_q8_k, dot_q4_0_q8_0, dot_q4_k_q8_k, dot_q5_k_q8_k, dot_q6_k_q8_k,
-    dot_q8_0_q8_0, quantize_q8_0, quantize_q8_k, Q8_0_BYTES, Q8_K_BYTES, QK, QK_K,
+    dequantize_row, dot1x4_q4_k_q8_k, dot1x4_q6_k_q8_k, dot2x4_q4_0_q8_0, dot2x4_q8_0_q8_0, dot4_q4_0_q8_0,
+    dot4_q4_k_q8_k, dot4_q6_k_q8_k, dot4_q8_0_q8_0, dot_f16_f32, dot_f32_bytes, dot_q2_k_q8_k, dot_q3_k_q8_k,
+    dot_q4_0_q8_0, dot_q4_k_q8_k, dot_q5_k_q8_k, dot_q6_k_q8_k, dot_q8_0_q8_0, quantize_q8_0, quantize_q8_k,
+    Q8_0_BYTES, Q8_K_BYTES, QK, QK_K,
 };
 use rayon::prelude::*;
 
@@ -89,7 +90,7 @@ pub fn matvec(out: &mut [f32], w: &WeightView, act: &Act) {
     let nb = w.cols / QK;
     let nb_k = w.cols / QK_K;
 
-    // Compute rows `[r0, r0 + out.len())` into `out`; Q4_0/Q8_0 use the 4-row kernels.
+    // Compute rows `[r0, r0 + out.len())` into `out`; Q4_0/Q8_0/Q4_K/Q6_K use 4-row kernels.
     let block = |r0: usize, out: &mut [f32]| {
         let mut k = 0;
         if quantized {
@@ -99,6 +100,17 @@ pub fn matvec(out: &mut [f32], w: &WeightView, act: &Act) {
                     dot4_q8_0_q8_0(wr, rb, &act.q8, nb)
                 } else {
                     dot4_q4_0_q8_0(wr, rb, &act.q8, nb)
+                };
+                out[k..k + 4].copy_from_slice(&d);
+                k += 4;
+            }
+        } else if matches!(w.ty, GgmlType::Q4_K | GgmlType::Q6_K) {
+            while k + 4 <= out.len() {
+                let wr = &w.data[(r0 + k) * rb..];
+                let d = if w.ty == GgmlType::Q4_K {
+                    dot4_q4_k_q8_k(wr, rb, &act.q8k, nb_k)
+                } else {
+                    dot4_q6_k_q8_k(wr, rb, &act.q8k, nb_k)
                 };
                 out[k..k + 4].copy_from_slice(&d);
                 k += 4;
@@ -216,6 +228,49 @@ pub fn matmat(out: &mut [f32], w: &WeightView, acts: &[Act], scratch: &mut Vec<f
                     }
                 }
                 k += 4;
+            }
+        } else if matches!(w.ty, GgmlType::Q4_K | GgmlType::Q6_K) {
+            if n >= 4 {
+                while k < m {
+                    let r = r0 + k;
+                    let wr = &w.data[r * rb..(r + 1) * rb];
+                    let mut t = 0;
+                    while t + 4 <= n {
+                        let xs = [
+                            acts[t].q8k.as_slice(),
+                            acts[t + 1].q8k.as_slice(),
+                            acts[t + 2].q8k.as_slice(),
+                            acts[t + 3].q8k.as_slice(),
+                        ];
+                        let d = if w.ty == GgmlType::Q4_K {
+                            dot1x4_q4_k_q8_k(wr, xs, nb_k)
+                        } else {
+                            dot1x4_q6_k_q8_k(wr, xs, nb_k)
+                        };
+                        chunk[k * n + t..k * n + t + 4].copy_from_slice(&d);
+                        t += 4;
+                    }
+                    while t < n {
+                        chunk[k * n + t] = dot_single(w.ty, wr, &acts[t], nb, nb_k);
+                        t += 1;
+                    }
+                    k += 1;
+                }
+            } else {
+                while k + 4 <= m {
+                    let wr = &w.data[(r0 + k) * rb..];
+                    for (t, a) in acts.iter().enumerate() {
+                        let d = if w.ty == GgmlType::Q4_K {
+                            dot4_q4_k_q8_k(wr, rb, &a.q8k, nb_k)
+                        } else {
+                            dot4_q6_k_q8_k(wr, rb, &a.q8k, nb_k)
+                        };
+                        for (j, dv) in d.iter().enumerate() {
+                            chunk[(k + j) * n + t] = *dv;
+                        }
+                    }
+                    k += 4;
+                }
             }
         }
         while k < m {
