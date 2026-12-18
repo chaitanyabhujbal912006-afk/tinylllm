@@ -40,9 +40,10 @@ Top-1 token agreement: 100 % on every position of every variant; cosine similari
 (Float differences of ~1e-6 are summation-order noise; the quantized kernels agree with llama.cpp
 to float printing precision because they do the same integer arithmetic.)
 
-**Tokenizer:** 54/54 cases identical to `llama-tokenize` (18 strings × {BOS + specials, no specials,
-no BOS}): merges, byte fallback, multi-byte Unicode, 300-character runs, special tokens in text, and
-llama.cpp's rule that text directly after a special token receives the SPM space prefix.
+**Tokenizer:** 1590/1590 cases identical to `llama-tokenize` (`tools/compare_tokenizer.py --bpe-suite`:
+106 corpus entries × 3 modes across `tiny_f32` SPM and `llama-bpe`, `qwen2`, `gpt-2`, `default` BPE):
+merges, byte fallback, multi-byte Unicode & emojis, contractions, digits, whitespace/newline edge
+cases, special tokens in text, and SPM space-prefix after special tokens.
 
 ## Results — real pretrained model (TinyLlama-1.1B-Chat-v1.0 Q8_0, TheBloke, Apache-2.0)
 
@@ -87,7 +88,7 @@ $ tinyllm gen models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf -p "Once upon a time in 
 Once upon a time in a magical forest there was a girl named Lily. Lily was very kind hearted and she loved to help people. One day, Lily had a dream that she was a fairy. She was flying through the clouds, playing with the flowers and dancing with the trees. She landed in a beautiful castle in the middle of a big forest. She saw a dragon flying over the castle, and the dragon said to her, "Lily, you are very pretty and kind, but you are not a fairy. You need to be careful." Lily was frightened and ran away from the castle. She heard a
 ```
 
-## Automated tests (cargo test, 71 + 3 = 74 tests)
+## Automated tests (cargo test, 81 non-gated + 3 gated = 84 tests)
 
 * `tests/reference.rs`: logits for all ten variants (five 64-dim + five 256-dim K-quants) vs committed
   NumPy-generated expectations (1e-4); incremental decode == full recompute (causality + KV cache);
@@ -95,10 +96,10 @@ Once upon a time in a magical forest there was a girl named Lily. Lily was very 
 * `tests/k_quant.rs`: 20 hand-crafted `Q2_K`–`Q6_K` blocks dequantized vs `gguf.quants.dequantize`
   (`max_abs = 0.000e0`); K-quant `dot_q*_k_q8_k` vs dequantized reference; all K-quant rows in the
   five K-quant fixtures checked scalar vs AVX2 (`<= 1e-5`).
-* `tests/gguf_files.rs`: parse real fixtures; every truncation; 3 000 random header corruptions;
+* `tests/gguf_files.rs`: parse real fixtures; BPE fixture roundtrip across 106-string corpus and injection isolation; every truncation; 3 000 random header corruptions;
   150 corrupted files through the full loader; truncated tensor data.
 * `tests/generation.rs`: determinism, seed reproducibility, streaming == decode, context limits, cancel.
-* `tests/server.rs`: routing, auth, OpenAI response shape, SSE, stop sequences, validation, caps,
+* `tests/server.rs`: routing, auth, OpenAI `/v1/completions` & `/v1/chat/completions` shapes, SSE deltas, stop sequences, validation, caps, prompt-injection isolation,
   hostile HTTP (oversized body/headers, chunked bodies, bad lengths), slow-loris deadline, concurrency, connection cap.
 * `tests/real_model.rs` (gated by `TINYLLM_TEST_MODEL` env var): tokenizer round-trip 20 strings,
   logits top-10 match committed llama.cpp values (1e-3), greedy 16 tokens match committed ids.
@@ -138,13 +139,29 @@ The capital of France is Paris.
 prompt: 6 tokens, 12.7 tok/s | generated: 48 tokens, 15.7 tok/s | kernels: avx2 | threads: 16
 ```
 
+### Re-run 2026-12-18 (after P3 BPE, chat templates, `/v1/chat/completions`, and `tinyllm chat`)
+
+Commands (Windows 11, x86-64 AVX2), all exit 0:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --release                                              # 81 non-gated passed (+ 3 gated skipped)
+$env:TINYLLM_TEST_MODEL="models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf"
+cargo test --test real_model --release                            # gated: 3 passed; max_abs_err = 4.7e-05 + real chat template check
+$env:LLAMACPP_DIR="C:\projects\llama.cpp"
+.\tools\verify_against_llamacpp.ps1                               # all 10 models <= 7.2e-06; tokenizer 1590/1590 (SPM + 4 BPE pre variants)
+```
+
 ## NOT verified (be honest about this)
 
 * Long-context behaviour beyond 2048: positions >= 2048 (context shift / sliding) are not implemented.
   Near-boundary behaviour at 2044 tokens is checked (2026-12-15); beyond-boundary is not.
-* Full real pretrained `Q4_K_M` checkpoint (all layers K-quantized): `Q2_K`–`Q6_K` are verified on 256-dim synthetic models (`<= 5.7e-6` vs `llama.cpp`) and `Q6_K` `output.weight` is verified on real `TinyLlama Q4_0`.
+* Full real pretrained `Q4_K_M` or multi-GB Llama-3 / Qwen2.5 BPE checkpoints were not downloaded and run end-to-end:
+  K-quants (`Q2_K`–`Q6_K`) are verified on 256-dim synthetic models (`<= 5.7e-6` vs `llama.cpp`) plus `Q6_K` `output.weight` on real `TinyLlama Q4_0`;
+  GPT-2 BPE (`llama-bpe`, `qwen2`, `gpt-2`, `default`) is verified across 1590 differential cases against `llama-tokenize.exe`.
 * RoPE scaling variants (`rope_freqs.weight` / Llama-3 factors are loaded but untested) and models > 1.1B parameters.
 * The scalar fallback is tested on x86 only through direct kernel tests; ARM hardware was not available.
-* BPE tokenizers and chat templates are not implemented.
+* Arbitrary custom Jinja2 macros in `tokenizer.chat_template` are not executed; built-in family detection covers ChatML, Llama-3, Zephyr/TinyLlama, Llama-2, Mistral, Gemma, Phi-3/4 (verified against Python `jinja2`).
 * Real-model Q8_0/Q4_0/Q6_K logits tolerance not tightened to 1e-3 (Q8_0/Q8_K activation quantization amplifies sub-ulp float noise on near-tie blocks); documented as known gap.
 

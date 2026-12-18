@@ -10,20 +10,21 @@ GGUF file ──mmap──▶ model (forward pass) ──▶ sampler ──▶ t
 ```
 
 * **Parser:** hardened GGUF v2/v3 reader (every length bounds-checked; fuzz-style tests).
-* **Tokenizer:** SentencePiece-style (`llama`) with score-based merges and byte fallback.
+* **Tokenizer:** SentencePiece (`llama`) and GPT-2 byte-level BPE (`gpt2`, supporting `llama3`/`llama-bpe`, `qwen2`, `gpt-2`, and `default` pre-tokenizers).
+* **Chat:** GGUF `tokenizer.chat_template` detection (`ChatML`, `Llama-3`, `Zephyr`/`TinyLlama`, `Llama-2`, `Mistral`, `Gemma`, `Phi-3/4`) with prompt-injection isolation (`parse_special = false` on message content).
 * **Math:** hand-written RMSNorm, RoPE (adjacent-pair *and* split-half), grouped-query attention,
   SwiGLU, KV cache, batched prompt prefill.
 * **Quantization:** `Q8_0`, `Q4_0`, and K-quants (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) with `Q8_0`
   and `Q8_K` activation quantization, AVX2 kernels with runtime detection and a portable scalar fallback.
 * **Sampling:** greedy, temperature, top-k, top-p, repetition penalty, seeded and reproducible.
-* **Serving:** dependency-light OpenAI-compatible HTTP server (`/v1/completions`, SSE streaming,
-  API key, hard limits).
+* **Serving:** dependency-light OpenAI-compatible HTTP server (`/v1/completions`, `/v1/chat/completions`,
+  SSE streaming, API key, hard limits).
 * **Architectures:** `llama` (LLaMA/Mistral-style) and `qwen2` (biases + NeoX-style RoPE).
 
-> **Status: v0.1, verified on 10 synthetic models (incl. K-quants `Q2_K`–`Q6_K`) + TinyLlama-1.1B-Chat-v1.0 (`Q8_0` & `Q4_0`/`Q6_K`).**
+> **Status: v0.1, verified on 11 synthetic models (incl. K-quants `Q2_K`–`Q6_K` and GPT-2 BPE) + TinyLlama-1.1B-Chat-v1.0 (`Q8_0` & `Q4_0`/`Q6_K`).**
 > The engine's logits match llama.cpp to ~2.3e-7–6.8e-6 on ten generated models (64-dim `F32`/`F16`/`Q8_0`/`Q4_0`/`Qwen2`
-> and 256-dim `Q2_K`–`Q6_K`), and the tokenizer is identical to llama.cpp on 54/54 test strings
-> (see [docs/VERIFICATION.md](docs/VERIFICATION.md)). Real-model verification on
+> and 256-dim `Q2_K`–`Q6_K`), and the tokenizer is identical to `llama-tokenize` on 1590/1590 cases
+> across SPM and all four BPE pre-tokenizers (see [docs/VERIFICATION.md](docs/VERIFICATION.md)). Real-model verification on
 > TinyLlama-1.1B-Chat-v1.0 (`Q8_0` and `Q4_0` with `Q6_K` `output.weight`) shows:
 > tokenizer 100 % match on 6 prompts; top-1 logits 94–100 % agreement; greedy 64-token
 > equality on 3/6 prompts (divergences are first-max ties within float noise).
@@ -40,8 +41,8 @@ cargo build --release
 ## Get a model
 
 tinyllm needs a GGUF file whose weights are `F32`, `F16`, `Q4_0`, `Q8_0`, or K-quants
-(`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`), architecture `llama` or `qwen2`, and a SentencePiece
-(`tokenizer.ggml.model = "llama"`) vocabulary (e.g. TinyLlama, Llama-2, Mistral-7B). If you have
+(`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`), architecture `llama` or `qwen2`, and a SentencePiece (`llama`)
+or GPT-2 byte-level BPE (`gpt2`: Llama-3, Qwen2, GPT-2, ...) vocabulary. If you have
 an unsupported quant or F16 file, produce a supported one with llama.cpp's quantizer:
 
 ```bash
@@ -62,7 +63,10 @@ tinyllm gen model-q8_0.gguf -p "The capital of France is" -n 48 --temp 0 --stats
 # Sample with a fixed seed
 tinyllm gen model-q8_0.gguf -p "Once upon a time" -n 100 --temp 0.8 --top-p 0.95 --seed 7
 
-# Token ids (compatible with llama.cpp's tokenizer for supported vocabularies)
+# Interactive chat (auto-detects GGUF chat template)
+tinyllm chat model-q8_0.gguf --system "You are helpful." -n 256
+
+# Token ids (compatible with llama.cpp's tokenizer for SPM & BPE vocabularies)
 tinyllm tokenize model-q8_0.gguf -p "hello world"
 
 # Throughput
@@ -82,6 +86,11 @@ curl -s localhost:8080/v1/completions \
 # Server-sent events:
 curl -sN localhost:8080/v1/completions -H "Authorization: Bearer $TINYLLM_API_KEY" \
   -d '{"prompt":"Hello","max_tokens":32,"stream":true}'
+
+# OpenAI chat completions (streaming or non-streaming):
+curl -s localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer $TINYLLM_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
 ```
 
 Server safety defaults: binds to loopback, refuses non-loopback binds without an API key,
@@ -165,11 +174,12 @@ tiled GEMM kernels over repacked weights; it is item P4 in the agent prompts.
 
 ```
 src/gguf.rs        GGUF parser (mmap, bounds checks)         src/quant.rs   f16, Q8_0/Q4_0, K-quants, kernels
-src/tokenizer.rs   SPM tokenizer + streaming UTF-8 decode    src/ops.rs     matvec/matmat, norm, rope
-src/model.rs       config, weights, forward + prefill        src/sampler.rs token sampling
-src/generate.rs    generation loop                           src/server.rs  HTTP server
+src/tokenizer.rs   SPM + GPT-2 BPE tokenizers, UTF-8 stream  src/ops.rs     matvec/matmat, norm, rope
+src/chat.rs        chat templates + injection defense        src/model.rs   config, weights, forward + prefill
+src/generate.rs    generation loop                           src/sampler.rs token sampling
+src/server.rs      HTTP server (/completions, /chat/...)     src/main.rs    CLI (`gen`, `chat`, `serve`, ...)
 tools/             fixture generators, NumPy reference, llama.cpp comparison tools
-tests/             74 tests incl. numerical reference, K-quants, corruption fuzzing, HTTP, gated real-model
+tests/             81 tests + 3 gated real-model tests (numerical ref, BPE, HTTP, fuzzing)
 docs/              architecture, verification log, benchmarks, roadmap
 ```
 
@@ -185,8 +195,7 @@ python tools/make_expected.py tests/fixtures     # regenerate expected logits fr
 ## Known limitations
 
 * No IQ-quants (`IQ2`, `IQ3`, `IQ4`), no BF16, no MoE, no GPU.
-* SentencePiece tokenizers only (no GPT-2/BPE, so Llama-3/Qwen vocabularies don't load yet).
-* No chat-template handling or `/v1/chat/completions` yet.
+* Chat templating uses family detection rather than full arbitrary Jinja2 execution (custom tool-call/macro templates fall back or error cleanly; see [docs/DECISIONS.md](docs/DECISIONS.md)).
 * x86-64 AVX2 and a portable scalar path; no NEON kernels (the scalar path is used on ARM).
 * The mmap'd model file must not be modified or truncated while running.
 

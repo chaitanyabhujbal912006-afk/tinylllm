@@ -6,7 +6,7 @@
 flowchart LR
   F[model.gguf] -->|mmap| G[gguf.rs<br/>header + tensor table]
   G --> M[model.rs<br/>Config + weight views]
-  G --> T[tokenizer.rs<br/>SPM vocab]
+  G --> T[tokenizer.rs<br/>SPM + GPT-2 BPE]
   P[prompt text] --> T --> IDS[token ids]
   IDS --> S[Session<br/>KV cache + scratch]
   M --> S
@@ -27,10 +27,11 @@ flowchart LR
 | `quant` | f16 conversion, `Q8_0`/`Q4_0` & K-quants (`Q2_K`–`Q6_K`, `Q8_K`), activation quantization, dot kernels | scalar reference + AVX2/FMA/F16C kernels chosen at runtime; 4-row `Q8_0`/`Q4_0` kernels |
 | `ops` | `matvec`, `matmat`, RMSNorm, softmax, SiLU, RoPE | `Act` holds `Q8_0` and/or `Q8_K` quantized activations; rayon over output rows |
 | `model` | `Config`, weight binding + shape validation, `Session` (forward, prefill) | `llama` + `qwen2`; dense only |
-| `tokenizer` | SentencePiece-style encode/decode, special tokens, byte fallback | mirrors llama.cpp's SPM algorithm incl. space-prefix rules |
+| `tokenizer` | SentencePiece + GPT-2 byte-level BPE encode/decode, special tokens, streaming UTF-8 | mirrors `llama-vocab.cpp` SPM and `unicode.cpp` pre-tokenizers (`llama-bpe`, `qwen2`, `gpt-2`, `default`) |
+| `chat` | GGUF chat-template detection, rendering, history trimming, injection-safe encoding | ChatML, Llama-3, Zephyr/TinyLlama, Llama-2, Mistral, Gemma, Phi-3/4 via `encode_fragments` |
 | `sampler` | repetition penalty, temperature, top-k, top-p, greedy | xorshift64* PRNG, seedable |
-| `generate` | generation loop, stats, cancellation | streams text through `Utf8Stream` |
-| `server` | HTTP/1.1 + SSE, OpenAI-style `/v1/completions` | `std::net`, bounded everything |
+| `generate` | generation loop, stats, cancellation | streams text through `Utf8Stream`, optional EOG stop IDs |
+| `server` | HTTP/1.1 + SSE, OpenAI-style `/v1/completions` & `/v1/chat/completions` | `std::net`, bounded everything |
 
 ## The forward pass (one token, one layer)
 
