@@ -47,3 +47,31 @@ block packers for `Q2_K`–`Q6_K` in `tools/make_tiny_models.py` and writing the
 256-dim fixtures (`tiny_q2_k.gguf`..`tiny_q6_k.gguf`) with `GGUFWriter`. Both
 `gguf.quants.dequantize` (in `tools/reference_forward.py`) and `llama.cpp`
 consume these fixtures directly.
+
+## 2026-12-18 — BPE pre-tokenizers and chat templates without extra crates
+
+Discrepancy: GGUF GPT-2 byte-level BPE pre-tokenization patterns (`llama3`,
+`qwen2`, `gpt-2`, `default`) use regex features like negative lookahead
+`\s+(?!\S)` and `\p{L}` / `\p{N}`, while `tokenizer.chat_template` stores HF
+Jinja2 template strings. Adding `fancy-regex` and `minijinja` would introduce
+external crates when P3 allows either embedded templates or llama.cpp-style
+family detection and rule 5 prefers `std`.
+
+Decision: implement both in pure `std`:
+- `src/tokenizer.rs` implements the exact codepoint-based pre-tokenizers from
+  `llama.cpp/src/unicode.cpp` (`pretokenize_llama3_or_qwen2`,
+  `pretokenize_gpt2`, `pretokenize_default`) and compile-time `BYTE_TO_CHAR` /
+  `CHAR_TO_BYTE` tables. Differential testing via `tools/compare_tokenizer.py
+  --bpe-suite` verified 1590/1590 identical token ID sequences against
+  `llama-tokenize.exe` across SPM and all four BPE `pre` modes.
+- `src/chat.rs` implements `llama.cpp/src/llama-chat.cpp`-style template
+  detection and rendering for ChatML, Llama-3, Zephyr / TinyLlama, Llama-2,
+  Mistral (v1/v3/v7), Gemma, and Phi-3/4, verified against Python `jinja2`
+  with HF flags (`trim_blocks=True, lstrip_blocks=True`). Template framing and
+  message payloads stay separated via `Tokenizer::encode_fragments`
+  (`allow_special = true` vs `false`) so literal special tokens in user text
+  never emit control IDs.
+
+Revisit trigger: if we need to support arbitrary custom GGUF `tokenizer.chat_template`
+Jinja2 scripts (such as complex tool-calling or reasoning-tag logic not covered by
+the built-in families), add `minijinja` behind clear `encode_fragments` isolation.

@@ -350,50 +350,89 @@ impl Tokenizer {
     /// Encode `text`. With `parse_special`, occurrences of control/user-defined token strings
     /// (for example `<s>`) in the text become those tokens instead of plain text.
     pub fn encode(&self, text: &str, add_bos: bool, parse_special: bool) -> Vec<u32> {
+        self.encode_fragments(&[(text, parse_special)], add_bos)
+    }
+
+    /// Encode an ordered sequence of `(text, allow_special)` slices.
+    ///
+    /// Template framing passes `allow_special = true`, while untrusted user/assistant content
+    /// passes `allow_special = false` so literal special tokens cannot hijack control flow.
+    /// Consecutive raw text runs are merged before SPM/BPE tokenization.
+    pub fn encode_fragments(&self, segments: &[(&str, bool)], add_bos: bool) -> Vec<u32> {
         let mut out = Vec::new();
         if add_bos && self.add_bos {
             if let Some(b) = self.bos {
                 out.push(b);
             }
         }
-        // Partition into raw runs and special tokens.
         enum Frag<'a> {
-            Raw(&'a str),
+            Raw(String),
             Special(u32),
+            BorrowRaw(&'a str),
         }
-        let mut frags: Vec<Frag> = Vec::new();
-        if parse_special && !self.specials.is_empty() {
-            let mut rest = text;
-            'outer: while !rest.is_empty() {
-                // earliest match wins; among equal positions the longest special wins
-                let mut best: Option<(usize, usize, u32)> = None;
-                for (s, id) in &self.specials {
-                    if let Some(p) = rest.find(s.as_str()) {
-                        let better = match best {
-                            None => true,
-                            Some((bp, bl, _)) => p < bp || (p == bp && s.len() > bl),
-                        };
-                        if better {
-                            best = Some((p, s.len(), *id));
-                        }
-                    }
-                }
-                match best {
-                    Some((p, l, id)) => {
-                        if p > 0 {
-                            frags.push(Frag::Raw(&rest[..p]));
-                        }
-                        frags.push(Frag::Special(id));
-                        rest = &rest[p + l..];
-                    }
-                    None => {
-                        frags.push(Frag::Raw(rest));
-                        break 'outer;
-                    }
-                }
+        let mut raw_frags: Vec<Frag> = Vec::new();
+        for &(text, parse_special) in segments {
+            if text.is_empty() {
+                continue;
             }
-        } else if !text.is_empty() {
-            frags.push(Frag::Raw(text));
+            if parse_special && !self.specials.is_empty() {
+                let mut rest = text;
+                'outer: while !rest.is_empty() {
+                    // earliest match wins; among equal positions the longest special wins
+                    let mut best: Option<(usize, usize, u32)> = None;
+                    for (s, id) in &self.specials {
+                        if let Some(p) = rest.find(s.as_str()) {
+                            let better = match best {
+                                None => true,
+                                Some((bp, bl, _)) => p < bp || (p == bp && s.len() > bl),
+                            };
+                            if better {
+                                best = Some((p, s.len(), *id));
+                            }
+                        }
+                    }
+                    match best {
+                        Some((p, l, id)) => {
+                            if p > 0 {
+                                raw_frags.push(Frag::BorrowRaw(&rest[..p]));
+                            }
+                            raw_frags.push(Frag::Special(id));
+                            rest = &rest[p + l..];
+                        }
+                        None => {
+                            raw_frags.push(Frag::BorrowRaw(rest));
+                            break 'outer;
+                        }
+                    }
+                }
+            } else {
+                raw_frags.push(Frag::BorrowRaw(text));
+            }
+        }
+        // Coalesce consecutive raw fragments so SPM space-prefix and BPE boundaries match flat text.
+        let mut frags: Vec<Frag> = Vec::with_capacity(raw_frags.len());
+        for f in raw_frags {
+            match f {
+                Frag::Special(id) => frags.push(Frag::Special(id)),
+                Frag::BorrowRaw(s) => match frags.last_mut() {
+                    Some(Frag::BorrowRaw(prev)) => {
+                        let mut merged = String::with_capacity(prev.len() + s.len());
+                        merged.push_str(prev);
+                        merged.push_str(s);
+                        *frags.last_mut().unwrap() = Frag::Raw(merged);
+                    }
+                    Some(Frag::Raw(buf)) => buf.push_str(s),
+                    _ => frags.push(Frag::BorrowRaw(s)),
+                },
+                Frag::Raw(buf) => frags.push(Frag::Raw(buf)),
+            }
+        }
+        fn raw_slice<'b>(f: &'b Frag<'_>) -> &'b str {
+            match f {
+                Frag::BorrowRaw(s) => s,
+                Frag::Raw(s) => s.as_str(),
+                Frag::Special(_) => "",
+            }
         }
         match &self.model {
             ModelKind::Spm => {
@@ -406,7 +445,8 @@ impl Tokenizer {
                             out.push(*id);
                             prev_special = true;
                         }
-                        Frag::Raw(raw) => {
+                        Frag::BorrowRaw(_) | Frag::Raw(_) => {
+                            let raw = raw_slice(f);
                             let mut s = String::with_capacity(raw.len() + 3);
                             if prev_special && self.add_space_prefix {
                                 s.push(SPACE);
@@ -424,8 +464,8 @@ impl Tokenizer {
                 for f in frags.iter() {
                     match f {
                         Frag::Special(id) => out.push(*id),
-                        Frag::Raw(raw) => {
-                            for word in pretokenize(*pre, raw) {
+                        Frag::BorrowRaw(_) | Frag::Raw(_) => {
+                            for word in pretokenize(*pre, raw_slice(f)) {
                                 self.encode_bpe_word(word, merges, *ignore_merges, &mut out);
                             }
                         }
@@ -551,7 +591,7 @@ impl Tokenizer {
         }
         if ignore_merges {
             if let Some(&id) = self.map.get(&encoded) {
-                if self.kinds[id as usize] != Kind::Control {
+                if !matches!(self.kinds[id as usize], Kind::Control | Kind::UserDefined) {
                     out.push(id);
                     return;
                 }

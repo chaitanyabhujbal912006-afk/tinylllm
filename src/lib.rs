@@ -4,6 +4,7 @@
 //! quantized kernels in [`quant`]) -> [`sampler`] -> [`tokenizer`] decode. [`generate`]
 //! ties them together and [`server`] exposes an OpenAI-compatible HTTP API.
 
+pub mod chat;
 pub mod error;
 pub mod generate;
 pub mod gguf;
