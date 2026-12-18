@@ -21,15 +21,15 @@ USAGE:
   tinyllm info <model.gguf> [--tensors]
   tinyllm gen <model.gguf> -p <prompt> [-n 64] [--temp 0.8] [--top-k 40] [--top-p 0.95]
                            [--repeat-penalty 1.0] [--seed N] [--ctx N] [--threads N]
-                           [--no-bos] [--no-special] [--stats]
+                           [--kv-f16] [--no-bos] [--no-special] [--stats]
   tinyllm chat <model.gguf> [--system TEXT] [-n 256] [--temp 0.8] [--top-k 40] [--top-p 0.95]
-                            [--repeat-penalty 1.0] [--seed N] [--ctx N] [--threads N]
+                            [--repeat-penalty 1.0] [--seed N] [--ctx N] [--threads N] [--kv-f16]
   tinyllm tokenize <model.gguf> -p <text> [--no-bos] [--no-special]
   tinyllm logits <model.gguf> (--ids 1,2,3 | -p <text>) [--all] [--ctx N]
   tinyllm greedy <model.gguf> (--ids 1,2,3 | -p <text>) [-n 64] [--ctx N] [--threads N]
-  tinyllm bench <model.gguf> [--pp 64] [--tg 64] [--reps 3] [--threads N] [--json]
+  tinyllm bench <model.gguf> [--pp 64] [--tg 64] [--reps 3] [--threads N] [--kv-f16] [--json]
   tinyllm serve <model.gguf> [--addr 127.0.0.1:8080] [--api-key KEY] [--ctx N]
-                             [--max-tokens N] [--model-name NAME] [--threads N]
+                             [--max-tokens N] [--model-name NAME] [--threads N] [--kv-f16]
 
 The server reads TINYLLM_API_KEY if --api-key is not given.";
 
@@ -162,7 +162,7 @@ fn cmd_gen(args: &Args) -> Result<()> {
     let (model, tok) = load(args)?;
     let prompt = args.get(&["-p", "--prompt"]).ok_or_else(|| Error::Invalid("missing -p <prompt>".into()))?;
     let n_ctx: usize = args.num(&["--ctx"], 2048)?;
-    let mut session = Session::new(&model, n_ctx)?;
+    let mut session = Session::new_with_kv_f16(&model, n_ctx, args.has("--kv-f16"))?;
     let mut sampler = Sampler::new(SamplerParams {
         temperature: args.num(&["--temp"], 0.8)?,
         top_k: args.num(&["--top-k"], 40)?,
@@ -258,7 +258,7 @@ fn cmd_bench(args: &Args) -> Result<()> {
     let vocab = model.cfg.vocab_size as u32;
     let (mut best_pp, mut best_tg) = (0f64, 0f64);
     for _ in 0..reps.max(1) {
-        let mut s = Session::new(&model, n_ctx)?;
+        let mut s = Session::new_with_kv_f16(&model, n_ctx, args.has("--kv-f16"))?;
         let t0 = Instant::now();
         let ids: Vec<u32> = (0..pp.min(n_ctx)).map(|i| 1 + (i as u32 % (vocab - 1).max(1))).collect();
         let last = ids.last().copied().unwrap_or(1);
@@ -312,7 +312,7 @@ fn cmd_serve(args: &Args) -> Result<()> {
         "tinyllm listening on http://{} (POST /v1/completions, POST /v1/chat/completions, GET /v1/models, GET /health)",
         listener.local_addr()?
     );
-    serve(listener, Arc::new(AppState::new(model, tok, opts)))?;
+    serve(listener, Arc::new(AppState::new(model, tok, opts).with_kv_f16(args.has("--kv-f16"))))?;
     Ok(())
 }
 
@@ -365,7 +365,7 @@ fn cmd_chat(args: &Args) -> Result<()> {
             parse_special: false,
             stop_at_eos: true,
         };
-        let mut session = Session::new(&model, n_ctx)?;
+        let mut session = Session::new_with_kv_f16(&model, n_ctx, args.has("--kv-f16"))?;
         let mut filter = StopFilter::new(stop_strings.clone());
         let mut reply = String::new();
         let mut stopped = false;

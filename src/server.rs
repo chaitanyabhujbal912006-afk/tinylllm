@@ -49,6 +49,7 @@ pub struct AppState {
     pub model: Model,
     pub tok: Tokenizer,
     pub opts: ServerOptions,
+    kv_f16: bool,
     chat_template: std::result::Result<ChatTemplate, String>,
     gen_lock: Mutex<()>,
     active: AtomicUsize,
@@ -62,11 +63,17 @@ impl AppState {
             model,
             tok,
             opts,
+            kv_f16: false,
             chat_template,
             gen_lock: Mutex::new(()),
             active: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    pub fn with_kv_f16(mut self, kv_f16: bool) -> Self {
+        self.kv_f16 = kv_f16;
+        self
     }
 }
 
@@ -510,7 +517,8 @@ fn serve_generation(
     let model = state.opts.model_name.clone();
 
     let _guard = state.gen_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut session = Session::new(&state.model, state.opts.n_ctx).map_err(|e| err(500, e.to_string()))?;
+    let mut session = Session::new_with_kv_f16(&state.model, state.opts.n_ctx, state.kv_f16)
+        .map_err(|e| err(500, e.to_string()))?;
     let mut sampler = Sampler::new(common.sampler.clone());
     let opts = GenOptions {
         max_new_tokens: common.max_tokens,

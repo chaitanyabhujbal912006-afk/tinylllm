@@ -111,3 +111,25 @@ fn prefill_rejects_bad_input() {
     assert!(s.prefill(&[1; 8]).is_ok());
     assert!(s.prefill(&[1]).is_err());
 }
+
+#[test]
+fn f16_kv_cache_halves_memory_and_matches_f32_logits() {
+    use tinyllm::model::Session;
+    let toks: Vec<u32> = (0..16).map(|i| 1 + ((i * 7) % 50) as u32).collect();
+    for name in ["f32", "qwen2_f32"] {
+        let m = Model::open(fixture(&format!("tiny_{name}.gguf"))).unwrap();
+        let mut s32 = Session::new_with_kv_f16(&m, 64, false).unwrap();
+        let mut s16 = Session::new_with_kv_f16(&m, 64, true).unwrap();
+        assert_eq!(s16.kv_cache_bytes() * 2, s32.kv_cache_bytes());
+
+        let l32 = s32.prefill(&toks).unwrap().to_vec();
+        let l16 = s16.prefill(&toks).unwrap().to_vec();
+        let next32 = s32.forward(7).unwrap().to_vec();
+        let next16 = s16.forward(7).unwrap().to_vec();
+        for (a, b) in l32.iter().zip(&l16).chain(next32.iter().zip(&next16)) {
+            assert!((a - b).abs() <= 5e-3 + 5e-3 * a.abs(), "{name}: {a} vs {b}");
+        }
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+        assert_eq!(argmax(&next32), argmax(&next16));
+    }
+}

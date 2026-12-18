@@ -5,8 +5,8 @@
 
 use crate::error::{Error, Result};
 use crate::gguf::{GgmlType, GgufFile, TensorInfo};
-use crate::ops::{matmat, matvec, rmsnorm, rope_head, rope_inv_freq, silu, Act, WeightView};
-use crate::quant::{dequantize_row, QK};
+use crate::ops::{matmat, matvec, rmsnorm, rope_head, rope_inv_freq, silu, vec_dot_f32, Act, WeightView};
+use crate::quant::{dequantize_row, dot_f16_f32, f16_to_f32, f32_to_f16, QK};
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -336,14 +336,61 @@ struct Batch {
 /// Maximum number of prompt tokens processed together by [`Session::prefill`].
 pub const PREFILL_BATCH: usize = 64;
 
+enum KvBuf {
+    F32(Vec<f32>),
+    F16(Vec<u8>),
+}
+
+#[derive(Clone, Copy)]
+enum KvSlice<'a> {
+    F32(&'a [f32]),
+    F16(&'a [u8]),
+}
+
+impl KvBuf {
+    fn new(len: usize, f16: bool) -> KvBuf {
+        if f16 {
+            KvBuf::F16(vec![0u8; len * 2])
+        } else {
+            KvBuf::F32(vec![0.0; len])
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        match self {
+            KvBuf::F32(v) => v.len() * 4,
+            KvBuf::F16(v) => v.len(),
+        }
+    }
+
+    fn write(&mut self, elem_offset: usize, src: &[f32]) {
+        match self {
+            KvBuf::F32(v) => v[elem_offset..elem_offset + src.len()].copy_from_slice(src),
+            KvBuf::F16(v) => {
+                let dst = &mut v[elem_offset * 2..(elem_offset + src.len()) * 2];
+                for (slot, &x) in dst.chunks_exact_mut(2).zip(src) {
+                    slot.copy_from_slice(&f32_to_f16(x).to_le_bytes());
+                }
+            }
+        }
+    }
+
+    fn slice(&self, elem_offset: usize, elem_len: usize) -> KvSlice<'_> {
+        match self {
+            KvBuf::F32(v) => KvSlice::F32(&v[elem_offset..elem_offset + elem_len]),
+            KvBuf::F16(v) => KvSlice::F16(&v[elem_offset * 2..(elem_offset + elem_len) * 2]),
+        }
+    }
+}
+
 /// Inference state for one sequence: KV cache, position, and scratch buffers.
 pub struct Session<'m> {
     batch: Option<Box<Batch>>,
     model: &'m Model,
     n_ctx: usize,
     pos: usize,
-    k_cache: Vec<f32>,
-    v_cache: Vec<f32>,
+    k_cache: KvBuf,
+    v_cache: KvBuf,
     x: Vec<f32>,
     xb: Vec<f32>,
     q: Vec<f32>,
@@ -363,6 +410,11 @@ pub struct Session<'m> {
 impl<'m> Session<'m> {
     /// Create a session with room for `n_ctx` tokens (clamped to the model's context length).
     pub fn new(model: &'m Model, n_ctx: usize) -> Result<Session<'m>> {
+        Self::new_with_kv_f16(model, n_ctx, false)
+    }
+
+    /// Create a session storing keys and values either in F32 or F16 (`kv_f16 = true` halves KV RAM).
+    pub fn new_with_kv_f16(model: &'m Model, n_ctx: usize, kv_f16: bool) -> Result<Session<'m>> {
         let c = &model.cfg;
         let n_ctx = n_ctx.min(c.ctx_len);
         if n_ctx == 0 {
@@ -379,8 +431,8 @@ impl<'m> Session<'m> {
             model,
             n_ctx,
             pos: 0,
-            k_cache: vec![0.0; cache],
-            v_cache: vec![0.0; cache],
+            k_cache: KvBuf::new(cache, kv_f16),
+            v_cache: KvBuf::new(cache, kv_f16),
             x: vec![0.0; c.dim],
             xb: vec![0.0; c.dim],
             q: vec![0.0; c.q_dim()],
@@ -403,6 +455,9 @@ impl<'m> Session<'m> {
     }
     pub fn n_ctx(&self) -> usize {
         self.n_ctx
+    }
+    pub fn kv_cache_bytes(&self) -> usize {
+        self.k_cache.byte_len() + self.v_cache.byte_len()
     }
     pub fn reset(&mut self) {
         self.pos = 0;
@@ -510,13 +565,13 @@ impl<'m> Session<'m> {
                     rope_head(&mut b.k[o..o + head_dim], c.n_rot, pos, &m.inv_freq, c.rope_neox);
                 }
                 let base = (li * n_ctx + pos) * kv_dim;
-                self.k_cache[base..base + kv_dim].copy_from_slice(&b.k[t * kv_dim..(t + 1) * kv_dim]);
-                self.v_cache[base..base + kv_dim].copy_from_slice(&b.v[t * kv_dim..(t + 1) * kv_dim]);
+                self.k_cache.write(base, &b.k[t * kv_dim..(t + 1) * kv_dim]);
+                self.v_cache.write(base, &b.v[t * kv_dim..(t + 1) * kv_dim]);
             }
 
             let layer_off = li * n_ctx * kv_dim;
-            let kc = &self.k_cache[layer_off..layer_off + n_ctx * kv_dim];
-            let vc = &self.v_cache[layer_off..layer_off + n_ctx * kv_dim];
+            let kc = self.k_cache.slice(layer_off, n_ctx * kv_dim);
+            let vc = self.v_cache.slice(layer_off, n_ctx * kv_dim);
             let qb = &b.q;
             let n_heads = c.n_heads;
             b.attn_out[..n * q_dim].par_chunks_mut(head_dim).enumerate().for_each(|(i, out_h)| {
@@ -617,12 +672,12 @@ impl<'m> Session<'m> {
                 );
             }
             let base = (li * self.n_ctx + pos) * kv_dim;
-            self.k_cache[base..base + kv_dim].copy_from_slice(&self.k);
-            self.v_cache[base..base + kv_dim].copy_from_slice(&self.v);
+            self.k_cache.write(base, &self.k);
+            self.v_cache.write(base, &self.v);
 
             let layer_off = li * self.n_ctx * kv_dim;
-            let kc = &self.k_cache[layer_off..layer_off + self.n_ctx * kv_dim];
-            let vc = &self.v_cache[layer_off..layer_off + self.n_ctx * kv_dim];
+            let kc = self.k_cache.slice(layer_off, self.n_ctx * kv_dim);
+            let vc = self.v_cache.slice(layer_off, self.n_ctx * kv_dim);
             let q = &self.q;
             let n_ctx = self.n_ctx;
             let attend = |h: usize, out_h: &mut [f32], att_h: &mut [f32]| {
@@ -685,8 +740,8 @@ impl<'m> Session<'m> {
 #[allow(clippy::too_many_arguments)]
 fn attend_head(
     q: &[f32],
-    kc: &[f32],
-    vc: &[f32],
+    kc: KvSlice<'_>,
+    vc: KvSlice<'_>,
     kv_dim: usize,
     kv_off: usize,
     pos: usize,
@@ -695,17 +750,39 @@ fn attend_head(
 ) {
     let hd = q.len();
     let scale = 1.0 / (hd as f32).sqrt();
-    for t in 0..=pos {
-        let kt = &kc[t * kv_dim + kv_off..t * kv_dim + kv_off + hd];
-        att[t] = crate::ops::vec_dot_f32(q, kt) * scale;
+    match kc {
+        KvSlice::F32(kbuf) => {
+            for (t, a) in att.iter_mut().enumerate().take(pos + 1) {
+                let s = t * kv_dim + kv_off;
+                *a = vec_dot_f32(q, &kbuf[s..s + hd]) * scale;
+            }
+        }
+        KvSlice::F16(kbuf) => {
+            for (t, a) in att.iter_mut().enumerate().take(pos + 1) {
+                let s = (t * kv_dim + kv_off) * 2;
+                *a = dot_f16_f32(&kbuf[s..s + hd * 2], q) * scale;
+            }
+        }
     }
     crate::ops::softmax(&mut att[..=pos]);
     out.fill(0.0);
-    for t in 0..=pos {
-        let p = att[t];
-        let vt = &vc[t * kv_dim + kv_off..t * kv_dim + kv_off + hd];
-        for (o, v) in out.iter_mut().zip(vt) {
-            *o += p * v;
+    match vc {
+        KvSlice::F32(vbuf) => {
+            for (t, &p) in att.iter().enumerate().take(pos + 1) {
+                let s = t * kv_dim + kv_off;
+                for (o, v) in out.iter_mut().zip(&vbuf[s..s + hd]) {
+                    *o += p * v;
+                }
+            }
+        }
+        KvSlice::F16(vbuf) => {
+            for (t, &p) in att.iter().enumerate().take(pos + 1) {
+                let s = (t * kv_dim + kv_off) * 2;
+                for (o, chunk) in out.iter_mut().zip(vbuf[s..s + hd * 2].chunks_exact(2)) {
+                    let v = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    *o += p * v;
+                }
+            }
         }
     }
 }
