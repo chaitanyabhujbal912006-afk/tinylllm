@@ -810,6 +810,69 @@ mod avx2 {
     }
 
     #[inline]
+    #[target_feature(enable = "avx2,f16c")]
+    unsafe fn load_f16x4_scales(xps: [*const u8; 4]) -> [f32; 4] {
+        let h0 = (xps[0] as *const u16).read_unaligned() as u64;
+        let h1 = (xps[1] as *const u16).read_unaligned() as u64;
+        let h2 = (xps[2] as *const u16).read_unaligned() as u64;
+        let h3 = (xps[3] as *const u16).read_unaligned() as u64;
+        let packed = (h0 | (h1 << 16) | (h2 << 32) | (h3 << 48)) as i64;
+        let v = _mm_cvtph_ps(_mm_cvtsi64_si128(packed));
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), v);
+        out
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot2x4_q8_0_q8_0(
+        w: &[u8],
+        row_bytes: usize,
+        xs: [&[u8]; 4],
+        nblocks: usize,
+    ) -> [[f32; 4]; 2] {
+        assert!(w.len() >= row_bytes + nblocks * Q8_0_BYTES);
+        for x in xs {
+            assert!(x.len() >= nblocks * Q8_0_BYTES);
+        }
+        let mut acc = [[_mm256_setzero_ps(); 4]; 2];
+        for b in 0..nblocks {
+            let off = b * Q8_0_BYTES;
+            let xps = [
+                xs[0].as_ptr().add(off),
+                xs[1].as_ptr().add(off),
+                xs[2].as_ptr().add(off),
+                xs[3].as_ptr().add(off),
+            ];
+            let dx = load_f16x4_scales(xps);
+            let xv = [
+                _mm256_loadu_si256(xps[0].add(2) as *const __m256i),
+                _mm256_loadu_si256(xps[1].add(2) as *const __m256i),
+                _mm256_loadu_si256(xps[2].add(2) as *const __m256i),
+                _mm256_loadu_si256(xps[3].add(2) as *const __m256i),
+            ];
+            let wp0 = w.as_ptr().add(off);
+            let wp1 = wp0.add(row_bytes);
+            let hw0 = (wp0 as *const u16).read_unaligned() as u32;
+            let hw1 = (wp1 as *const u16).read_unaligned() as u32;
+            let dw_v = _mm_cvtph_ps(_mm_cvtsi32_si128((hw0 | (hw1 << 16)) as i32));
+            let dw0 = _mm_cvtss_f32(dw_v);
+            let dw1 = _mm_cvtss_f32(_mm_shuffle_ps(dw_v, dw_v, 1));
+            let wv0 = _mm256_loadu_si256(wp0.add(2) as *const __m256i);
+            let wv1 = _mm256_loadu_si256(wp1.add(2) as *const __m256i);
+            for t in 0..4 {
+                let p0 = dot_i8_32(wv0, xv[t]);
+                acc[0][t] = _mm256_fmadd_ps(_mm256_set1_ps(dw0 * dx[t]), _mm256_cvtepi32_ps(p0), acc[0][t]);
+                let p1 = dot_i8_32(wv1, xv[t]);
+                acc[1][t] = _mm256_fmadd_ps(_mm256_set1_ps(dw1 * dx[t]), _mm256_cvtepi32_ps(p1), acc[1][t]);
+            }
+        }
+        [
+            [hsum(acc[0][0]), hsum(acc[0][1]), hsum(acc[0][2]), hsum(acc[0][3])],
+            [hsum(acc[1][0]), hsum(acc[1][1]), hsum(acc[1][2]), hsum(acc[1][3])],
+        ]
+    }
+
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn load_q4(wp: *const u8) -> __m256i {
         let mask = _mm_set1_epi8(0x0f);
@@ -854,6 +917,55 @@ mod avx2 {
             }
         }
         [hsum(acc[0]), hsum(acc[1]), hsum(acc[2]), hsum(acc[3])]
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot2x4_q4_0_q8_0(
+        w: &[u8],
+        row_bytes: usize,
+        xs: [&[u8]; 4],
+        nblocks: usize,
+    ) -> [[f32; 4]; 2] {
+        assert!(w.len() >= row_bytes + nblocks * Q4_0_BYTES);
+        for x in xs {
+            assert!(x.len() >= nblocks * Q8_0_BYTES);
+        }
+        let mut acc = [[_mm256_setzero_ps(); 4]; 2];
+        for b in 0..nblocks {
+            let off_x = b * Q8_0_BYTES;
+            let xps = [
+                xs[0].as_ptr().add(off_x),
+                xs[1].as_ptr().add(off_x),
+                xs[2].as_ptr().add(off_x),
+                xs[3].as_ptr().add(off_x),
+            ];
+            let dx = load_f16x4_scales(xps);
+            let xv = [
+                _mm256_loadu_si256(xps[0].add(2) as *const __m256i),
+                _mm256_loadu_si256(xps[1].add(2) as *const __m256i),
+                _mm256_loadu_si256(xps[2].add(2) as *const __m256i),
+                _mm256_loadu_si256(xps[3].add(2) as *const __m256i),
+            ];
+            let wp0 = w.as_ptr().add(b * Q4_0_BYTES);
+            let wp1 = wp0.add(row_bytes);
+            let hw0 = (wp0 as *const u16).read_unaligned() as u32;
+            let hw1 = (wp1 as *const u16).read_unaligned() as u32;
+            let dw_v = _mm_cvtph_ps(_mm_cvtsi32_si128((hw0 | (hw1 << 16)) as i32));
+            let dw0 = _mm_cvtss_f32(dw_v);
+            let dw1 = _mm_cvtss_f32(_mm_shuffle_ps(dw_v, dw_v, 1));
+            let wv0 = load_q4(wp0);
+            let wv1 = load_q4(wp1);
+            for t in 0..4 {
+                let p0 = dot_i8_32(wv0, xv[t]);
+                acc[0][t] = _mm256_fmadd_ps(_mm256_set1_ps(dw0 * dx[t]), _mm256_cvtepi32_ps(p0), acc[0][t]);
+                let p1 = dot_i8_32(wv1, xv[t]);
+                acc[1][t] = _mm256_fmadd_ps(_mm256_set1_ps(dw1 * dx[t]), _mm256_cvtepi32_ps(p1), acc[1][t]);
+            }
+        }
+        [
+            [hsum(acc[0][0]), hsum(acc[0][1]), hsum(acc[0][2]), hsum(acc[0][3])],
+            [hsum(acc[1][0]), hsum(acc[1][1]), hsum(acc[1][2]), hsum(acc[1][3])],
+        ]
     }
 
     #[inline]
@@ -1336,6 +1448,32 @@ pub fn dot4_q4_0_q8_0(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [
         return unsafe { avx2::dot4_q4_0_q8_0(w, row_bytes, x, nblocks) };
     }
     std::array::from_fn(|r| dot_q4_0_q8_0_scalar(&w[r * row_bytes..], x, nblocks))
+}
+
+/// Tiled dot products: two consecutive `Q8_0` weight rows across four activations.
+#[inline]
+pub fn dot2x4_q8_0_q8_0(w: &[u8], row_bytes: usize, xs: [&[u8]; 4], nblocks: usize) -> [[f32; 4]; 2] {
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: feature presence checked just above; slice lengths asserted inside.
+        return unsafe { avx2::dot2x4_q8_0_q8_0(w, row_bytes, xs, nblocks) };
+    }
+    std::array::from_fn(|r| {
+        std::array::from_fn(|t| dot_q8_0_q8_0_scalar(&w[r * row_bytes..], xs[t], nblocks))
+    })
+}
+
+/// Tiled dot products: two consecutive `Q4_0` weight rows across four activations.
+#[inline]
+pub fn dot2x4_q4_0_q8_0(w: &[u8], row_bytes: usize, xs: [&[u8]; 4], nblocks: usize) -> [[f32; 4]; 2] {
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: feature presence checked just above; slice lengths asserted inside.
+        return unsafe { avx2::dot2x4_q4_0_q8_0(w, row_bytes, xs, nblocks) };
+    }
+    std::array::from_fn(|r| {
+        std::array::from_fn(|t| dot_q4_0_q8_0_scalar(&w[r * row_bytes..], xs[t], nblocks))
+    })
 }
 
 #[inline]
@@ -1831,6 +1969,40 @@ mod tests {
                         (s - d).abs() <= 1e-3 * s.abs().max(1.0),
                         "{ty:?} fill_x={fill_x} fill_w={fill_w:#x}: scalar={s} avx2={d}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_2x4_kernels_match_scalar_and_single_row() {
+        let mut r = Lcg(777);
+        for nb in [1usize, 3, 8] {
+            let mut x_q8s = Vec::new();
+            for _ in 0..4 {
+                let xf: Vec<f32> = (0..nb * QK).map(|_| r.f()).collect();
+                let mut xq = vec![0u8; nb * Q8_0_BYTES];
+                quantize_q8_0(&xf, &mut xq);
+                x_q8s.push(xq);
+            }
+            let xs = [&x_q8s[0][..], &x_q8s[1][..], &x_q8s[2][..], &x_q8s[3][..]];
+
+            let mut w_q8 = Vec::with_capacity(2 * nb * Q8_0_BYTES);
+            let mut w_q4 = Vec::with_capacity(2 * nb * Q4_0_BYTES);
+            for _ in 0..2 * nb {
+                w_q8.extend(f32_to_f16(r.f() * 0.25).to_le_bytes());
+                w_q8.extend((0..32).map(|_| r.next() as u8));
+                w_q4.extend(f32_to_f16(r.f() * 0.25).to_le_bytes());
+                w_q4.extend((0..16).map(|_| r.next() as u8));
+            }
+            let g8 = dot2x4_q8_0_q8_0(&w_q8, nb * Q8_0_BYTES, xs, nb);
+            let g4 = dot2x4_q4_0_q8_0(&w_q4, nb * Q4_0_BYTES, xs, nb);
+            for row in 0..2 {
+                for tok in 0..4 {
+                    let s8 = dot_q8_0_q8_0_scalar(&w_q8[row * nb * Q8_0_BYTES..], xs[tok], nb);
+                    let s4 = dot_q4_0_q8_0_scalar(&w_q4[row * nb * Q4_0_BYTES..], xs[tok], nb);
+                    assert!((g8[row][tok] - s8).abs() <= 1e-4 * s8.abs().max(1.0));
+                    assert!((g4[row][tok] - s4).abs() <= 1e-4 * s4.abs().max(1.0));
                 }
             }
         }

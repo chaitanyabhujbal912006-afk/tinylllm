@@ -2,9 +2,9 @@
 
 use crate::gguf::GgmlType;
 use crate::quant::{
-    dequantize_row, dot4_q4_0_q8_0, dot4_q8_0_q8_0, dot_f16_f32, dot_f32_bytes, dot_q2_k_q8_k, dot_q3_k_q8_k,
-    dot_q4_0_q8_0, dot_q4_k_q8_k, dot_q5_k_q8_k, dot_q6_k_q8_k, dot_q8_0_q8_0, quantize_q8_0, quantize_q8_k,
-    Q8_0_BYTES, Q8_K_BYTES, QK, QK_K,
+    dequantize_row, dot2x4_q4_0_q8_0, dot2x4_q8_0_q8_0, dot4_q4_0_q8_0, dot4_q8_0_q8_0, dot_f16_f32,
+    dot_f32_bytes, dot_q2_k_q8_k, dot_q3_k_q8_k, dot_q4_0_q8_0, dot_q4_k_q8_k, dot_q5_k_q8_k, dot_q6_k_q8_k,
+    dot_q8_0_q8_0, quantize_q8_0, quantize_q8_k, Q8_0_BYTES, Q8_K_BYTES, QK, QK_K,
 };
 use rayon::prelude::*;
 
@@ -175,6 +175,34 @@ pub fn matmat(out: &mut [f32], w: &WeightView, acts: &[Act], scratch: &mut Vec<f
         let m = chunk.len() / n;
         let mut k = 0;
         if quantized {
+            if n >= 4 {
+                while k + 2 <= m {
+                    let wr = &w.data[(r0 + k) * rb..];
+                    let mut t = 0;
+                    while t + 4 <= n {
+                        let xs = [
+                            acts[t].q8.as_slice(),
+                            acts[t + 1].q8.as_slice(),
+                            acts[t + 2].q8.as_slice(),
+                            acts[t + 3].q8.as_slice(),
+                        ];
+                        let d = if w.ty == GgmlType::Q8_0 {
+                            dot2x4_q8_0_q8_0(wr, rb, xs, nb)
+                        } else {
+                            dot2x4_q4_0_q8_0(wr, rb, xs, nb)
+                        };
+                        chunk[k * n + t..k * n + t + 4].copy_from_slice(&d[0]);
+                        chunk[(k + 1) * n + t..(k + 1) * n + t + 4].copy_from_slice(&d[1]);
+                        t += 4;
+                    }
+                    while t < n {
+                        chunk[k * n + t] = dot_single(w.ty, wr, &acts[t], nb, nb_k);
+                        chunk[(k + 1) * n + t] = dot_single(w.ty, &wr[rb..], &acts[t], nb, nb_k);
+                        t += 1;
+                    }
+                    k += 2;
+                }
+            }
             while k + 4 <= m {
                 let wr = &w.data[(r0 + k) * rb..];
                 for (t, a) in acts.iter().enumerate() {
