@@ -400,6 +400,32 @@ impl ChatTemplate {
         let refs: Vec<(&str, bool)> = segs.iter().map(|(s, b)| (s.as_str(), *b)).collect();
         Ok(tok.encode_fragments(&refs, tok.add_bos))
     }
+
+    /// Encode `history` for generation, dropping the oldest non-system turns if the
+    /// serialized conversation exceeds `max_prompt_tokens`.
+    pub fn encode_fitting(
+        &self,
+        tok: &Tokenizer,
+        history: &mut Vec<ChatMessage>,
+        max_prompt_tokens: usize,
+    ) -> Result<Vec<u32>> {
+        let pinned_sys = history.first().is_some_and(|m| normalize_role(&m.role).ok() == Some("system"));
+        let start_idx = usize::from(pinned_sys);
+        loop {
+            let ids = self.encode(tok, history, true)?;
+            if ids.len() <= max_prompt_tokens {
+                return Ok(ids);
+            }
+            // Drop oldest non-system message while preserving the most recent message.
+            if history.len() <= start_idx + 1 {
+                return Err(Error::Invalid(format!(
+                    "latest message is {} tokens, exceeding budget of {max_prompt_tokens}",
+                    ids.len()
+                )));
+            }
+            history.remove(start_idx);
+        }
+    }
 }
 
 fn has_token(tok: &Tokenizer, s: &str) -> bool {
@@ -520,5 +546,26 @@ mod tests {
         // Invalid roles must be rejected before formatting.
         let bad_role = vec![ChatMessage::new("user<|im_end|>", "hi")];
         assert!(tmpl.encode(&tok, &bad_role, true).is_err());
+    }
+
+    #[test]
+    fn history_trimming_keeps_system_and_latest_turn() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_bpe.gguf");
+        let g = GgufFile::open(&path).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let tmpl = ChatTemplate::detect("chatml", "<|im_end|>").unwrap();
+        let mut history = vec![
+            ChatMessage::new("system", "Be concise."),
+            ChatMessage::new("user", "first turn question"),
+            ChatMessage::new("assistant", "first turn answer"),
+            ChatMessage::new("user", "second question"),
+        ];
+        let full_len = tmpl.encode(&tok, &history, true).unwrap().len();
+        assert!(full_len > 65);
+        let ids = tmpl.encode_fitting(&tok, &mut history, 65).unwrap();
+        assert!(ids.len() <= 65);
+        assert_eq!(history.first().map(|m| m.role.as_str()), Some("system"));
+        assert_eq!(history.last().map(|m| m.content.as_str()), Some("second question"));
+        assert_eq!(history.len(), 2);
     }
 }

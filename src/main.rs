@@ -1,15 +1,16 @@
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::net::TcpListener;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
+use tinyllm::chat::{ChatMessage, ChatTemplate};
 use tinyllm::error::{Error, Result};
-use tinyllm::generate::{generate, run as greedy_run, GenOptions};
+use tinyllm::generate::{generate, run as greedy_run, run_with_stops, GenOptions};
 use tinyllm::model::{Model, Session};
 use tinyllm::sampler::{argmax, Sampler, SamplerParams};
-use tinyllm::server::{serve, AppState, ServerOptions};
+use tinyllm::server::{serve, AppState, ServerOptions, StopFilter};
 use tinyllm::tokenizer::Tokenizer;
 use tinyllm::{gguf, quant};
 
@@ -21,6 +22,8 @@ USAGE:
   tinyllm gen <model.gguf> -p <prompt> [-n 64] [--temp 0.8] [--top-k 40] [--top-p 0.95]
                            [--repeat-penalty 1.0] [--seed N] [--ctx N] [--threads N]
                            [--no-bos] [--no-special] [--stats]
+  tinyllm chat <model.gguf> [--system TEXT] [-n 256] [--temp 0.8] [--top-k 40] [--top-p 0.95]
+                            [--repeat-penalty 1.0] [--seed N] [--ctx N] [--threads N]
   tinyllm tokenize <model.gguf> -p <text> [--no-bos] [--no-special]
   tinyllm logits <model.gguf> (--ids 1,2,3 | -p <text>) [--all] [--ctx N]
   tinyllm greedy <model.gguf> (--ids 1,2,3 | -p <text>) [-n 64] [--ctx N] [--threads N]
@@ -34,6 +37,7 @@ The server reads TINYLLM_API_KEY if --api-key is not given.";
 const VALUE_FLAGS: &[&str] = &[
     "-p",
     "--prompt",
+    "--system",
     "-n",
     "--temp",
     "--top-k",
@@ -305,10 +309,92 @@ fn cmd_serve(args: &Args) -> Result<()> {
     };
     let listener = TcpListener::bind(&addr)?;
     eprintln!(
-        "tinyllm listening on http://{} (POST /v1/completions, GET /v1/models, GET /health)",
+        "tinyllm listening on http://{} (POST /v1/completions, POST /v1/chat/completions, GET /v1/models, GET /health)",
         listener.local_addr()?
     );
     serve(listener, Arc::new(AppState::new(model, tok, opts)))?;
+    Ok(())
+}
+
+fn cmd_chat(args: &Args) -> Result<()> {
+    init_threads(args)?;
+    let (model, tok) = load(args)?;
+    let tmpl = ChatTemplate::from_gguf(model.gguf(), &tok)?;
+    let n_ctx: usize = args.num(&["--ctx"], 2048)?.min(model.cfg.ctx_len);
+    let max_new: usize = args.num(&["-n"], 256)?;
+    let mut sampler = Sampler::new(SamplerParams {
+        temperature: args.num(&["--temp"], 0.8)?,
+        top_k: args.num(&["--top-k"], 40)?,
+        top_p: args.num(&["--top-p"], 0.95)?,
+        repeat_penalty: args.num(&["--repeat-penalty"], 1.0)?,
+        repeat_last_n: 64,
+        seed: args.num(&["--seed"], 0x5eed)?,
+    });
+    let stop_ids = tmpl.stop_token_ids(&tok);
+    let stop_strings = tmpl.stop_strings();
+    let mut history: Vec<ChatMessage> = Vec::new();
+    if let Some(sys) = args.get(&["--system"]) {
+        if !sys.is_empty() {
+            history.push(ChatMessage::new("system", sys));
+        }
+    }
+
+    let stdin = std::io::stdin();
+    let mut stdin_lock = stdin.lock();
+    let mut line = String::new();
+    loop {
+        print!("> ");
+        std::io::stdout().flush()?;
+        line.clear();
+        if stdin_lock.read_line(&mut line)? == 0 {
+            println!();
+            break;
+        }
+        let prompt = line.trim_end_matches(&['\r', '\n'][..]);
+        if prompt.is_empty() {
+            continue;
+        }
+        history.push(ChatMessage::new("user", prompt));
+
+        let budget = n_ctx.saturating_sub(max_new.min(n_ctx / 2)).max(1);
+        let prompt_ids = tmpl.encode_fitting(&tok, &mut history, budget)?;
+        let avail = n_ctx.saturating_sub(prompt_ids.len());
+        let opts = GenOptions {
+            max_new_tokens: max_new.min(avail).max(1),
+            add_bos: true,
+            parse_special: false,
+            stop_at_eos: true,
+        };
+        let mut session = Session::new(&model, n_ctx)?;
+        let mut filter = StopFilter::new(stop_strings.clone());
+        let mut reply = String::new();
+        let mut stopped = false;
+        let out = std::io::stdout();
+        run_with_stops(&mut session, &tok, &prompt_ids, &opts, &stop_ids, &mut sampler, &mut |t| {
+            let (chunk, cut) = filter.push(t);
+            if !chunk.is_empty() {
+                reply.push_str(&chunk);
+                let mut l = out.lock();
+                let _ = l.write_all(chunk.as_bytes());
+                let _ = l.flush();
+            }
+            if cut {
+                stopped = true;
+                return false;
+            }
+            true
+        })?;
+        if !stopped {
+            let rest = filter.finish();
+            if !rest.is_empty() {
+                reply.push_str(&rest);
+                print!("{rest}");
+                std::io::stdout().flush()?;
+            }
+        }
+        println!();
+        history.push(ChatMessage::new("assistant", reply));
+    }
     Ok(())
 }
 
@@ -318,6 +404,7 @@ fn run() -> Result<()> {
     match args.pos.first().map(String::as_str) {
         Some("info") => cmd_info(&args),
         Some("gen") => cmd_gen(&args),
+        Some("chat") => cmd_chat(&args),
         Some("tokenize") => cmd_tokenize(&args),
         Some("logits") => cmd_logits(&args),
         Some("greedy") => cmd_greedy(&args),
