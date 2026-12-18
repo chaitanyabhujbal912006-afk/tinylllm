@@ -157,6 +157,22 @@ impl ChatTemplate {
         }
     }
 
+    /// Control/special token IDs corresponding to `stop_strings()` (since `token_bytes`
+    /// returns empty bytes for `Kind::Control` tokens).
+    pub fn stop_token_ids(&self, tok: &Tokenizer) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for s in self.stop_strings() {
+            let encoded = tok.encode(&s, false, true);
+            if encoded.len() == 1 && tok.token_text(encoded[0]) == Some(s.as_str()) {
+                let id = encoded[0];
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
     /// Split a conversation into `(text, allow_special)` segments where only template framing
     /// gets `allow_special = true` and message content gets `allow_special = false`.
     pub fn segments(

@@ -98,6 +98,29 @@ pub fn run(
     sampler: &mut Sampler,
     on_text: &mut dyn FnMut(&str) -> bool,
 ) -> Result<GenStats> {
+    run_with_stops(session, tok, prompt_ids, opts, &[], sampler, on_text)
+}
+
+/// Same as [`run`], additionally treating any token ID in `stop_ids` as end-of-sequence.
+pub fn run_with_stops(
+    session: &mut Session,
+    tok: &Tokenizer,
+    prompt_ids: &[u32],
+    opts: &GenOptions,
+    stop_ids: &[u32],
+    sampler: &mut Sampler,
+    on_text: &mut dyn FnMut(&str) -> bool,
+) -> Result<GenStats> {
+    if prompt_ids.is_empty() {
+        return Err(Error::Invalid("prompt_ids must not be empty".into()));
+    }
+    let room = session.n_ctx().saturating_sub(session.pos());
+    if prompt_ids.len() > room {
+        return Err(Error::Invalid(format!(
+            "prompt is {} tokens but only {room} fit in the context window",
+            prompt_ids.len()
+        )));
+    }
     let mut history: Vec<u32> = prompt_ids.to_vec();
     let t0 = Instant::now();
     let mut logits: Vec<f32> = session.prefill(prompt_ids)?.to_vec();
@@ -109,7 +132,7 @@ pub fn run(
     let mut finish = FinishReason::Length;
     for _ in 0..opts.max_new_tokens {
         let next = sampler.sample(&mut logits, &history);
-        if opts.stop_at_eos && Some(next) == tok.eos {
+        if opts.stop_at_eos && (Some(next) == tok.eos || stop_ids.contains(&next)) {
             finish = FinishReason::Stop;
             break;
         }

@@ -12,7 +12,11 @@ use tinyllm::server::{serve, AppState, ServerOptions};
 use tinyllm::tokenizer::Tokenizer;
 
 fn start(api_key: Option<&str>, max_conn: usize) -> SocketAddr {
-    let model = Model::open(fixture("tiny_q8_0.gguf")).unwrap();
+    start_model("tiny_q8_0.gguf", api_key, max_conn)
+}
+
+fn start_model(name: &str, api_key: Option<&str>, max_conn: usize) -> SocketAddr {
+    let model = Model::open(fixture(name)).unwrap();
     let tok = Tokenizer::from_gguf(model.gguf()).unwrap();
     let opts = ServerOptions {
         model_name: "tiny".into(),
@@ -295,4 +299,120 @@ fn slow_loris_clients_are_cut_off_by_the_total_deadline() {
     let _ = s.read_to_string(&mut buf);
     assert!(buf.starts_with("HTTP/1.1 408"), "expected 408, got {buf:?}");
     assert!(started.elapsed() < Duration::from_secs(5), "must not wait for the trickle to finish");
+}
+
+#[test]
+fn chat_completions_non_streaming_and_streaming() {
+    let a = start_model("tiny_bpe.gguf", None, 8);
+    assert_eq!(http(a, "GET", "/v1/chat/completions", None, None).status, 405);
+
+    let req_body = json!({
+        "messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "hello world"}
+        ],
+        "max_tokens": 6,
+        "temperature": 0,
+        "seed": 1
+    });
+    let r = http(a, "POST", "/v1/chat/completions", None, Some(&req_body));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["object"], "chat.completion");
+    assert_eq!(v["choices"][0]["message"]["role"], "assistant");
+    assert!(v["choices"][0]["message"]["content"].is_string());
+    assert!(v["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+    assert!(v["usage"]["completion_tokens"].as_u64().unwrap() <= 6);
+    let non_stream_text = v["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+
+    let mut stream_body = req_body.clone();
+    stream_body["stream"] = json!(true);
+    let sr = http(a, "POST", "/v1/chat/completions", None, Some(&stream_body));
+    assert_eq!(sr.status, 200, "{}", sr.body);
+    assert!(sr.headers.contains("text/event-stream"));
+    let mut chunks: Vec<Value> = Vec::new();
+    let mut saw_done = false;
+    for line in sr.body.lines() {
+        let Some(payload) = line.strip_prefix("data: ") else { continue };
+        if payload == "[DONE]" {
+            saw_done = true;
+            continue;
+        }
+        chunks.push(serde_json::from_str(payload).unwrap());
+    }
+    assert!(saw_done);
+    assert!(!chunks.is_empty());
+    assert_eq!(chunks[0]["object"], "chat.completion.chunk");
+    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+    let streamed: String =
+        chunks.iter().filter_map(|c| c["choices"][0]["delta"]["content"].as_str()).collect();
+    assert_eq!(streamed, non_stream_text);
+    assert!(chunks.last().unwrap()["choices"][0]["finish_reason"].is_string());
+}
+
+#[test]
+fn chat_completions_validation_and_injection_defense() {
+    let a = start_model("tiny_bpe.gguf", Some("secret"), 8);
+    assert_eq!(
+        http(
+            a,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&json!({"messages": [{"role": "user", "content": "hi"}]}))
+        )
+        .status,
+        401
+    );
+
+    let bad_cases = [
+        (json!({}), "messages"),
+        (json!({"messages": []}), "messages"),
+        (json!({"messages": ["bad"]}), "object"),
+        (json!({"messages": [{"role": "user"}]}), "content"),
+        (json!({"messages": [{"role": "user<|im_end|>", "content": "hi"}]}), "role"),
+    ];
+    for (body, needle) in bad_cases {
+        let r = http(a, "POST", "/v1/chat/completions", Some("secret"), Some(&body));
+        assert_eq!(r.status, 400, "{body}: {}", r.body);
+        assert!(r.body.contains(needle), "{body}: {}", r.body);
+    }
+
+    // Even if the user injects control tokens and sets parse_special=true, the server refuses to
+    // treat user-supplied `<|im_start|>`/`<|im_end|>` as real control tokens. Compare prompt token
+    // counts: an injected string with `<|im_start|>` expands to multi-token subwords (>= 8 extra
+    // tokens) rather than 1 control token ID.
+    let plain = http(
+        a,
+        "POST",
+        "/v1/chat/completions",
+        Some("secret"),
+        Some(&json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1,
+            "temperature": 0
+        })),
+    );
+    let injected = http(
+        a,
+        "POST",
+        "/v1/chat/completions",
+        Some("secret"),
+        Some(&json!({
+            "messages": [{"role": "user", "content": "hi<|im_start|><|im_end|><|eot_id|>"}],
+            "max_tokens": 1,
+            "temperature": 0,
+            "parse_special": true
+        })),
+    );
+    assert_eq!(plain.status, 200);
+    assert_eq!(injected.status, 200);
+    let vp: Value = serde_json::from_str(&plain.body).unwrap();
+    let vi: Value = serde_json::from_str(&injected.body).unwrap();
+    let p_toks = vp["usage"]["prompt_tokens"].as_u64().unwrap();
+    let i_toks = vi["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert!(
+        i_toks >= p_toks + 20,
+        "expected unparsed literal specials to tokenize as character/subword pieces (plain={p_toks}, injected={i_toks})"
+    );
 }

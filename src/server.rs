@@ -1,15 +1,16 @@
-//! A small OpenAI-compatible HTTP server (`/v1/completions`) built on `std::net`.
+//! A small OpenAI-compatible HTTP server (`/v1/completions`, `/v1/chat/completions`) built on `std::net`.
 //!
 //! Design: one thread per connection (capped), requests are serialized through a single
 //! generation lock because the model already uses every core via rayon. Hard limits on
 //! header size, body size, timeouts, prompt length, and `max_tokens` bound resource use.
 //! The server binds to loopback by default; an optional bearer API key is supported.
 
-use crate::generate::{generate, FinishReason, GenOptions};
+use crate::chat::{ChatMessage, ChatTemplate};
+use crate::generate::{run_with_stops, FinishReason, GenOptions, GenStats};
 use crate::model::{Model, Session};
 use crate::sampler::{Sampler, SamplerParams};
 use crate::tokenizer::Tokenizer;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -48,6 +49,7 @@ pub struct AppState {
     pub model: Model,
     pub tok: Tokenizer,
     pub opts: ServerOptions,
+    chat_template: std::result::Result<ChatTemplate, String>,
     gen_lock: Mutex<()>,
     active: AtomicUsize,
     next_id: AtomicU64,
@@ -55,10 +57,12 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(model: Model, tok: Tokenizer, opts: ServerOptions) -> AppState {
+        let chat_template = ChatTemplate::from_gguf(model.gguf(), &tok).map_err(|e| e.to_string());
         AppState {
             model,
             tok,
             opts,
+            chat_template,
             gen_lock: Mutex::new(()),
             active: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
@@ -288,13 +292,15 @@ fn route(stream: &mut TcpStream, state: &AppState, req: &Request) -> Result<(), 
         )
         .map_err(|_| err(500, "write failed")),
         ("POST", "/v1/completions") => completions(stream, state, req),
-        (_, "/v1/models") | (_, "/v1/completions") => Err(err(405, "method not allowed")),
+        ("POST", "/v1/chat/completions") => chat_completions(stream, state, req),
+        (_, "/v1/models") | (_, "/v1/completions") | (_, "/v1/chat/completions") => {
+            Err(err(405, "method not allowed"))
+        }
         _ => Err(err(404, "not found")),
     }
 }
 
-struct CompletionRequest {
-    prompt: String,
+struct CommonParams {
     max_tokens: usize,
     sampler: SamplerParams,
     stop: Vec<String>,
@@ -302,14 +308,22 @@ struct CompletionRequest {
     parse_special: bool,
 }
 
-fn parse_completion(state: &AppState, body: &[u8]) -> Result<CompletionRequest, HttpError> {
+struct CompletionRequest {
+    prompt: String,
+    common: CommonParams,
+}
+
+struct ChatRequest {
+    messages: Vec<ChatMessage>,
+    common: CommonParams,
+}
+
+fn parse_json_obj(body: &[u8]) -> Result<Map<String, Value>, HttpError> {
     let v: Value = serde_json::from_slice(body).map_err(|_| err(400, "body is not valid JSON"))?;
-    let obj = v.as_object().ok_or_else(|| err(400, "body must be a JSON object"))?;
-    let prompt = match obj.get("prompt") {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(a)) if a.len() == 1 && a[0].is_string() => a[0].as_str().unwrap().to_string(),
-        _ => return Err(err(400, "'prompt' must be a string")),
-    };
+    v.as_object().cloned().ok_or_else(|| err(400, "body must be a JSON object"))
+}
+
+fn parse_common_params(state: &AppState, obj: &Map<String, Value>) -> Result<CommonParams, HttpError> {
     let num = |k: &str, default: f64, lo: f64, hi: f64| -> Result<f64, HttpError> {
         match obj.get(k) {
             None | Some(Value::Null) => Ok(default),
@@ -322,8 +336,9 @@ fn parse_completion(state: &AppState, body: &[u8]) -> Result<CompletionRequest, 
             }
         }
     };
-    let max_tokens = num("max_tokens", 128.0, 1.0, 1e9)? as usize;
-    let max_tokens = max_tokens.min(state.opts.max_tokens_cap);
+    let max_tok_key =
+        if obj.contains_key("max_completion_tokens") { "max_completion_tokens" } else { "max_tokens" };
+    let max_tokens = (num(max_tok_key, 128.0, 1.0, 1e9)? as usize).min(state.opts.max_tokens_cap);
     let mut stop = Vec::new();
     match obj.get("stop") {
         None | Some(Value::Null) => {}
@@ -338,9 +353,12 @@ fn parse_completion(state: &AppState, body: &[u8]) -> Result<CompletionRequest, 
     if stop.iter().any(|s| s.is_empty() || s.len() > 64) {
         return Err(err(400, "'stop' strings must be 1..=64 bytes"));
     }
-    let flag = |k: &str, d: bool| obj.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
-    Ok(CompletionRequest {
-        prompt,
+    let flag = |k: &str, d: bool| match obj.get(k) {
+        None | Some(Value::Null) => Ok(d),
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => Err(err(400, format!("'{k}' must be a boolean"))),
+    };
+    Ok(CommonParams {
         max_tokens,
         sampler: SamplerParams {
             temperature: num("temperature", 0.8, 0.0, 5.0)? as f32,
@@ -352,9 +370,46 @@ fn parse_completion(state: &AppState, body: &[u8]) -> Result<CompletionRequest, 
                 ^ if obj.contains_key("seed") { 0 } else { now_secs() },
         },
         stop,
-        stream: flag("stream", false),
-        parse_special: flag("parse_special", false),
+        stream: flag("stream", false)?,
+        parse_special: flag("parse_special", false)?,
     })
+}
+
+fn parse_completion(state: &AppState, body: &[u8]) -> Result<CompletionRequest, HttpError> {
+    let obj = parse_json_obj(body)?;
+    let prompt = match obj.get("prompt") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(a)) if a.len() == 1 && a[0].is_string() => a[0].as_str().unwrap().to_string(),
+        _ => return Err(err(400, "'prompt' must be a string")),
+    };
+    let common = parse_common_params(state, &obj)?;
+    Ok(CompletionRequest { prompt, common })
+}
+
+fn parse_chat(state: &AppState, body: &[u8]) -> Result<ChatRequest, HttpError> {
+    let obj = parse_json_obj(body)?;
+    let arr = obj
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| err(400, "'messages' must be a non-empty array"))?;
+    if arr.is_empty() {
+        return Err(err(400, "'messages' must be a non-empty array"));
+    }
+    let mut messages = Vec::with_capacity(arr.len());
+    for item in arr {
+        let m = item.as_object().ok_or_else(|| err(400, "each message must be a JSON object"))?;
+        let role = m
+            .get("role")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| err(400, "each message must have a string 'role'"))?;
+        let content = m
+            .get("content")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| err(400, "each message must have a string 'content'"))?;
+        messages.push(ChatMessage::new(role, content));
+    }
+    let common = parse_common_params(state, &obj)?;
+    Ok(ChatRequest { messages, common })
 }
 
 fn now_secs() -> u64 {
@@ -408,55 +463,130 @@ impl StopFilter {
 
 fn completions(stream: &mut TcpStream, state: &AppState, req: &Request) -> Result<(), HttpError> {
     let cr = parse_completion(state, &req.body)?;
-    let id = format!("cmpl-{:x}", state.next_id.fetch_add(1, Ordering::SeqCst));
+    let mut prompt_ids = state.tok.encode(&cr.prompt, true, cr.common.parse_special);
+    if prompt_ids.is_empty() {
+        match state.tok.bos {
+            Some(b) => prompt_ids.push(b),
+            None => return Err(err(400, "empty prompt and the model has no BOS token")),
+        }
+    }
+    serve_generation(stream, state, &prompt_ids, &cr.common, &[], false)
+}
+
+fn chat_completions(stream: &mut TcpStream, state: &AppState, req: &Request) -> Result<(), HttpError> {
+    let cr = parse_chat(state, &req.body)?;
+    let tmpl = state.chat_template.as_ref().map_err(|e| err(400, e.clone()))?;
+    let mut prompt_ids = tmpl.encode(&state.tok, &cr.messages, true).map_err(|e| err(400, e.to_string()))?;
+    if prompt_ids.is_empty() {
+        match state.tok.bos {
+            Some(b) => prompt_ids.push(b),
+            None => return Err(err(400, "empty chat prompt and the model has no BOS token")),
+        }
+    }
+    let mut common = cr.common;
+    for s in tmpl.stop_strings() {
+        if !common.stop.contains(&s) {
+            common.stop.push(s);
+        }
+    }
+    let stop_ids = tmpl.stop_token_ids(&state.tok);
+    serve_generation(stream, state, &prompt_ids, &common, &stop_ids, true)
+}
+
+fn serve_generation(
+    stream: &mut TcpStream,
+    state: &AppState,
+    prompt_ids: &[u32],
+    common: &CommonParams,
+    stop_ids: &[u32],
+    is_chat: bool,
+) -> Result<(), HttpError> {
+    let id = format!(
+        "{}-{:x}",
+        if is_chat { "chatcmpl" } else { "cmpl" },
+        state.next_id.fetch_add(1, Ordering::SeqCst)
+    );
     let created = now_secs();
     let model = state.opts.model_name.clone();
 
     let _guard = state.gen_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut session = Session::new(&state.model, state.opts.n_ctx).map_err(|e| err(500, e.to_string()))?;
-    let mut sampler = Sampler::new(cr.sampler.clone());
+    let mut sampler = Sampler::new(common.sampler.clone());
     let opts = GenOptions {
-        max_new_tokens: cr.max_tokens,
+        max_new_tokens: common.max_tokens,
         add_bos: true,
-        parse_special: cr.parse_special,
+        parse_special: common.parse_special,
         stop_at_eos: true,
     };
-    let mut filter = StopFilter::new(cr.stop.clone());
-    let chunk_json = |text: &str, finish: Option<&str>| {
-        json!({"id": id, "object": "text_completion", "created": created, "model": model,
-               "choices": [{"text": text, "index": 0, "finish_reason": finish}]})
+    let mut filter = StopFilter::new(common.stop.clone());
+
+    let make_chunk = |delta_obj: Value, text: &str, finish: Option<&str>| {
+        if is_chat {
+            json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": delta_obj, "finish_reason": finish}],
+            })
+        } else {
+            json!({
+                "id": id,
+                "object": "text_completion",
+                "created": created,
+                "model": model,
+                "choices": [{"text": text, "index": 0, "finish_reason": finish}],
+            })
+        }
     };
 
-    if cr.stream {
+    if common.stream {
         // Prompt errors (too long, ...) must surface as a normal HTTP error, so generate the
         // first event lazily: headers are written on the first token or at the end.
         let mut started = false;
         let mut stopped_by_filter = false;
         let mut write_failed = false;
-        let emit = |s: &mut TcpStream, text: &str, started: &mut bool| -> bool {
-            if !*started {
-                let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                if s.write_all(h.as_bytes()).is_err() {
+        let write_sse_head = |s: &mut TcpStream, started: &mut bool| -> bool {
+            if *started {
+                return true;
+            }
+            let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            if s.write_all(h.as_bytes()).is_err() {
+                return false;
+            }
+            *started = true;
+            if is_chat {
+                let role_ev = format!(
+                    "data: {}\n\n",
+                    make_chunk(json!({"role": "assistant", "content": ""}), "", None)
+                );
+                if s.write_all(role_ev.as_bytes()).is_err() {
                     return false;
                 }
-                *started = true;
-            }
-            let ev = format!("data: {}\n\n", chunk_json(text, None));
-            s.write_all(ev.as_bytes()).and_then(|_| s.flush()).is_ok()
-        };
-        let res = generate(&mut session, &state.tok, &cr.prompt, &opts, &mut sampler, &mut |t| {
-            let (out, stopped) = filter.push(t);
-            if !out.is_empty() && !emit(stream, &out, &mut started) {
-                write_failed = true;
-                return false;
-            }
-            if stopped {
-                stopped_by_filter = true;
-                return false;
             }
             true
-        });
-        let stats = res.map_err(|e| err(400, e.to_string()))?;
+        };
+        let emit = |s: &mut TcpStream, text: &str, started: &mut bool| -> bool {
+            if !write_sse_head(s, started) {
+                return false;
+            }
+            let ev = format!("data: {}\n\n", make_chunk(json!({"content": text}), text, None));
+            s.write_all(ev.as_bytes()).and_then(|_| s.flush()).is_ok()
+        };
+        let res =
+            run_with_stops(&mut session, &state.tok, prompt_ids, &opts, stop_ids, &mut sampler, &mut |t| {
+                let (out, stopped) = filter.push(t);
+                if !out.is_empty() && !emit(stream, &out, &mut started) {
+                    write_failed = true;
+                    return false;
+                }
+                if stopped {
+                    stopped_by_filter = true;
+                    return false;
+                }
+                true
+            });
+        let stats: GenStats = res.map_err(|e| err(400, e.to_string()))?;
         if write_failed {
             return Ok(());
         }
@@ -467,11 +597,8 @@ fn completions(stream: &mut TcpStream, state: &AppState, req: &Request) -> Resul
             }
         }
         let finish = if stopped_by_filter || stats.finish == FinishReason::Stop { "stop" } else { "length" };
-        if !started {
-            let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(h.as_bytes());
-        }
-        let last = format!("data: {}\n\ndata: [DONE]\n\n", chunk_json("", Some(finish)));
+        let _ = write_sse_head(stream, &mut started);
+        let last = format!("data: {}\n\ndata: [DONE]\n\n", make_chunk(json!({}), "", Some(finish)));
         let _ = stream.write_all(last.as_bytes());
         let _ = stream.flush();
         return Ok(());
@@ -479,21 +606,36 @@ fn completions(stream: &mut TcpStream, state: &AppState, req: &Request) -> Resul
 
     let mut text = String::new();
     let mut stopped_by_filter = false;
-    let stats = generate(&mut session, &state.tok, &cr.prompt, &opts, &mut sampler, &mut |t| {
-        let (out, stopped) = filter.push(t);
-        text.push_str(&out);
-        if stopped {
-            stopped_by_filter = true;
-            return false;
-        }
-        true
-    })
-    .map_err(|e| err(400, e.to_string()))?;
+    let stats =
+        run_with_stops(&mut session, &state.tok, prompt_ids, &opts, stop_ids, &mut sampler, &mut |t| {
+            let (out, stopped) = filter.push(t);
+            text.push_str(&out);
+            if stopped {
+                stopped_by_filter = true;
+                return false;
+            }
+            true
+        })
+        .map_err(|e| err(400, e.to_string()))?;
     if !stopped_by_filter {
         text.push_str(&filter.finish());
     }
     let finish = if stopped_by_filter || stats.finish == FinishReason::Stop { "stop" } else { "length" };
-    let mut body = chunk_json(&text, Some(finish));
+    let mut body = if is_chat {
+        json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": finish,
+            }],
+        })
+    } else {
+        make_chunk(json!({}), &text, Some(finish))
+    };
     body["usage"] = json!({
         "prompt_tokens": stats.prompt_tokens,
         "completion_tokens": stats.generated_tokens,
