@@ -74,4 +74,21 @@ covers performance optimizations for both `Q4_0`/`Q8_0` and K-quants.
 | TinyLlama-1.1B `Q4_0`/`Q6_K` (4T) | prefill (`pp64`) | 14.3 | 46.4 | 0.31 |
 | TinyLlama-1.1B `Q4_0`/`Q6_K` (4T) | decode (`tg64`) | 10.7 | 25.4 | 0.42 |
 
-Note: K-quant kernels (`Q2_K`–`Q6_K`) currently use single-row AVX2 dot products without 4-row interleaving or weight repacking; closing that gap is part of P4.
+Note: the 2026-12-17 baseline ran before tiled prefill and 4-row K-quant kernels (and likely under lower battery/power-limit clocks).
+
+### After P4 tiled prefill & K-quant kernels (2026-12-18)
+
+Re-measured after adding `dot2x4_q8_0_q8_0`/`dot2x4_q4_0_q8_0` and `dot4`/`dot1x4` for `Q4_K`/`Q6_K` on the same machine alongside fresh `llama-bench` (`ead0e29`) baselines:
+
+| model | metric | tinyllm | llama.cpp | ratio |
+|---|---|---|---|---|
+| `Q4_K_M` (125M, 1T) | prefill (`pp64`) | 401.9 | 897.0 | 0.45 |
+| `Q4_K_M` (125M, 1T) | decode (`tg64`) | 114.6 | 170.4 | 0.67 |
+| `Q8_0` (125M, 1T) | prefill (`pp64`) | 345.3 | 530.7 | 0.65 |
+| `Q8_0` (125M, 1T) | decode (`tg64`) | 98.4 | 122.9 | 0.80 |
+| `Q4_0` (125M, 1T) | prefill (`pp64`) | 331.6 | 680.5 | 0.49 |
+| `Q4_0` (125M, 1T) | decode (`tg64`) | 118.0 | 197.2 | 0.60 |
+| TinyLlama-1.1B `Q4_0`/`Q6_K` (4T) | prefill (`pp64`) | 80.3 | 163.6 | 0.49 |
+| TinyLlama-1.1B `Q4_0`/`Q6_K` (4T) | decode (`tg64`) | 30.9 | 38.5 | 0.80 |
+
+Remaining gap vs `llama.cpp`: `llama.cpp` repacks weights at load time into contiguous SIMD-interleaved tiles (`Q4_0_4_8` / `Q4_K_...`) and uses OpenMP parallel loops without transpose scratch overhead.
