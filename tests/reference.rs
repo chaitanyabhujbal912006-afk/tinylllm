@@ -133,3 +133,26 @@ fn f16_kv_cache_halves_memory_and_matches_f32_logits() {
         assert_eq!(argmax(&next32), argmax(&next16));
     }
 }
+
+#[test]
+fn repacked_weights_match_mmap_logits() {
+    use tinyllm::model::Session;
+    let toks: Vec<u32> = (0..12).map(|i| 1 + ((i * 5) % 48) as u32).collect();
+    for name in ["q8_0", "q4_0"] {
+        let path = fixture(&format!("tiny_{name}.gguf"));
+        let mmap_m = Model::open(&path).unwrap();
+        let pack_m = Model::open_with_options(&path, true).unwrap();
+        assert_eq!(mmap_m.repacked_bytes(), 0);
+        assert!(pack_m.repacked_bytes() > 0);
+
+        let mut sm = Session::new(&mmap_m, 64).unwrap();
+        let mut sp = Session::new(&pack_m, 64).unwrap();
+        let lm = sm.prefill(&toks).unwrap().to_vec();
+        let lp = sp.prefill(&toks).unwrap().to_vec();
+        let nm = sm.forward(9).unwrap().to_vec();
+        let np = sp.forward(9).unwrap().to_vec();
+        for (i, (a, b)) in lm.iter().zip(&lp).chain(nm.iter().zip(&np)).enumerate() {
+            assert!((a - b).abs() <= 1e-4 + 1e-4 * a.abs(), "{name} idx {i}: {a} vs {b}");
+        }
+    }
+}

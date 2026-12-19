@@ -6,9 +6,10 @@
 use crate::error::{Error, Result};
 use crate::gguf::{GgmlType, GgufFile, TensorInfo};
 use crate::ops::{
-    matmat, matvec, rmsnorm_into, rope_head, rope_inv_freq, swiglu_into, vec_dot_f32, Act, WeightView,
+    matmat_packed, matvec_packed, rmsnorm_into, rope_head, rope_inv_freq, swiglu_into, vec_dot_f32, Act,
+    WeightView,
 };
-use crate::quant::{dequantize_row, dot_f16_f32, f16_to_f32, f32_to_f16, QK};
+use crate::quant::{dequantize_row, dot_f16_f32, f16_to_f32, f32_to_f16, pack_weights_x4, QK};
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -127,14 +128,15 @@ impl Config {
     }
 }
 
-/// Byte range + shape of a weight matrix inside the mapped file.
-#[derive(Clone, Copy, Debug)]
+/// Byte range + shape of a weight matrix inside the mapped file, plus optional repacked tiles.
+#[derive(Clone, Debug)]
 struct W {
     start: usize,
     end: usize,
     ty: GgmlType,
     rows: usize,
     cols: usize,
+    packed: Option<Vec<u8>>,
 }
 
 struct Layer {
@@ -188,16 +190,24 @@ pub struct Model {
 
 impl Model {
     pub fn open(path: impl AsRef<Path>) -> Result<Model> {
-        Model::from_gguf(GgufFile::open(path)?)
+        Model::open_with_options(path, false)
+    }
+
+    pub fn open_with_options(path: impl AsRef<Path>, repack: bool) -> Result<Model> {
+        Model::from_gguf_with_options(GgufFile::open(path)?, repack)
     }
 
     pub fn from_gguf(gguf: GgufFile) -> Result<Model> {
+        Model::from_gguf_with_options(gguf, false)
+    }
+
+    pub fn from_gguf_with_options(gguf: GgufFile, repack: bool) -> Result<Model> {
         let cfg = Config::from_gguf(&gguf)?;
         let (q_dim, kv_dim) = (cfg.q_dim(), cfg.kv_dim());
 
-        let bind = |name: &str, rows: usize, cols: usize| -> Result<W> {
+        let bind = |name: &str, rows: usize, cols: usize, do_repack: bool| -> Result<W> {
             let t = gguf.tensor(name).ok_or_else(|| Error::Format(format!("missing tensor '{name}'")))?;
-            bind_weight(&gguf, t, rows, cols)
+            bind_weight(&gguf, t, rows, cols, do_repack)
         };
         let vec_f32 = |name: &str, n: usize| -> Result<Vec<f32>> { load_vector(&gguf, name, n) };
         let opt_vec = |name: &str, n: usize| -> Result<Option<Vec<f32>>> {
@@ -208,11 +218,11 @@ impl Model {
             }
         };
 
-        let tok_embd = bind("token_embd.weight", cfg.vocab_size, cfg.dim)?;
+        let tok_embd = bind("token_embd.weight", cfg.vocab_size, cfg.dim, false)?;
         let output = if gguf.tensor("output.weight").is_some() {
-            bind("output.weight", cfg.vocab_size, cfg.dim)?
+            bind("output.weight", cfg.vocab_size, cfg.dim, repack)?
         } else {
-            tok_embd // tied embeddings
+            bind("token_embd.weight", cfg.vocab_size, cfg.dim, repack)? // tied embeddings
         };
         let out_norm = vec_f32("output_norm.weight", cfg.dim)?;
 
@@ -221,17 +231,17 @@ impl Model {
             let p = |s: &str| format!("blk.{i}.{s}");
             layers.push(Layer {
                 attn_norm: vec_f32(&p("attn_norm.weight"), cfg.dim)?,
-                wq: bind(&p("attn_q.weight"), q_dim, cfg.dim)?,
-                wk: bind(&p("attn_k.weight"), kv_dim, cfg.dim)?,
-                wv: bind(&p("attn_v.weight"), kv_dim, cfg.dim)?,
-                wo: bind(&p("attn_output.weight"), cfg.dim, q_dim)?,
+                wq: bind(&p("attn_q.weight"), q_dim, cfg.dim, repack)?,
+                wk: bind(&p("attn_k.weight"), kv_dim, cfg.dim, repack)?,
+                wv: bind(&p("attn_v.weight"), kv_dim, cfg.dim, repack)?,
+                wo: bind(&p("attn_output.weight"), cfg.dim, q_dim, repack)?,
                 bq: opt_vec(&p("attn_q.bias"), q_dim)?,
                 bk: opt_vec(&p("attn_k.bias"), kv_dim)?,
                 bv: opt_vec(&p("attn_v.bias"), kv_dim)?,
                 ffn_norm: vec_f32(&p("ffn_norm.weight"), cfg.dim)?,
-                w_gate: bind(&p("ffn_gate.weight"), cfg.ffn_dim, cfg.dim)?,
-                w_up: bind(&p("ffn_up.weight"), cfg.ffn_dim, cfg.dim)?,
-                w_down: bind(&p("ffn_down.weight"), cfg.dim, cfg.ffn_dim)?,
+                w_gate: bind(&p("ffn_gate.weight"), cfg.ffn_dim, cfg.dim, repack)?,
+                w_up: bind(&p("ffn_up.weight"), cfg.ffn_dim, cfg.dim, repack)?,
+                w_down: bind(&p("ffn_down.weight"), cfg.dim, cfg.ffn_dim, repack)?,
             });
         }
 
@@ -257,8 +267,34 @@ impl Model {
         &self.gguf
     }
 
+    /// Bytes held in optional 4-row repacked weight buffers (`0` unless opened with `repack=true`).
+    pub fn repacked_bytes(&self) -> usize {
+        let one = |w: &W| w.packed.as_ref().map_or(0, Vec::len);
+        self.layers
+            .iter()
+            .map(|l| {
+                one(&l.wq)
+                    + one(&l.wk)
+                    + one(&l.wv)
+                    + one(&l.wo)
+                    + one(&l.w_gate)
+                    + one(&l.w_up)
+                    + one(&l.w_down)
+            })
+            .sum::<usize>()
+            + one(&self.output)
+    }
+
     fn view(&self, w: &W) -> WeightView<'_> {
         WeightView { ty: w.ty, data: &self.gguf.bytes()[w.start..w.end], rows: w.rows, cols: w.cols }
+    }
+
+    fn mv(&self, out: &mut [f32], w: &W, act: &Act) {
+        matvec_packed(out, &self.view(w), act, w.packed.as_deref());
+    }
+
+    fn mm(&self, out: &mut [f32], w: &W, acts: &[Act], scratch: &mut Vec<f32>) {
+        matmat_packed(out, &self.view(w), acts, scratch, w.packed.as_deref());
     }
 
     /// Dequantize the embedding row for `token` into `out` (length `dim`).
@@ -280,7 +316,7 @@ impl Model {
     }
 }
 
-fn bind_weight(g: &GgufFile, t: &TensorInfo, rows: usize, cols: usize) -> Result<W> {
+fn bind_weight(g: &GgufFile, t: &TensorInfo, rows: usize, cols: usize, repack: bool) -> Result<W> {
     let ty = t.ggml_type()?;
     if t.dims.len() != 2 || t.dims[0] != cols as u64 || t.dims[1] != rows as u64 {
         return Err(Error::Format(format!(
@@ -299,7 +335,8 @@ fn bind_weight(g: &GgufFile, t: &TensorInfo, rows: usize, cols: usize) -> Result
     if end > g.bytes().len() {
         return Err(Error::Format(format!("tensor '{}' extends past end of file", t.name)));
     }
-    Ok(W { start, end, ty, rows, cols })
+    let packed = if repack { pack_weights_x4(ty, &g.bytes()[start..end], rows, cols) } else { None };
+    Ok(W { start, end, ty, rows, cols, packed })
 }
 
 fn load_vector(g: &GgufFile, name: &str, n: usize) -> Result<Vec<f32>> {
@@ -528,9 +565,9 @@ impl<'m> Session<'m> {
             for t in 0..n {
                 rmsnorm_into(&mut b.act_dim[t], &b.x[t * dim..(t + 1) * dim], &l.attn_norm, c.rms_eps);
             }
-            matmat(&mut b.q[..n * q_dim], &m.view(&l.wq), &b.act_dim[..n], &mut b.mm_scratch);
-            matmat(&mut b.k[..n * kv_dim], &m.view(&l.wk), &b.act_dim[..n], &mut b.mm_scratch);
-            matmat(&mut b.v[..n * kv_dim], &m.view(&l.wv), &b.act_dim[..n], &mut b.mm_scratch);
+            m.mm(&mut b.q[..n * q_dim], &l.wq, &b.act_dim[..n], &mut b.mm_scratch);
+            m.mm(&mut b.k[..n * kv_dim], &l.wk, &b.act_dim[..n], &mut b.mm_scratch);
+            m.mm(&mut b.v[..n * kv_dim], &l.wv, &b.act_dim[..n], &mut b.mm_scratch);
             for t in 0..n {
                 if let Some(bias) = &l.bq {
                     for (o, bv) in b.q[t * q_dim..(t + 1) * q_dim].iter_mut().zip(bias) {
@@ -581,7 +618,7 @@ impl<'m> Session<'m> {
             for t in 0..n {
                 b.act_q[t].set(&b.attn_out[t * q_dim..(t + 1) * q_dim]);
             }
-            matmat(&mut b.tmp[..n * dim], &m.view(&l.wo), &b.act_q[..n], &mut b.mm_scratch);
+            m.mm(&mut b.tmp[..n * dim], &l.wo, &b.act_q[..n], &mut b.mm_scratch);
             for (x, d) in b.x[..n * dim].iter_mut().zip(&b.tmp[..n * dim]) {
                 *x += d;
             }
@@ -590,8 +627,8 @@ impl<'m> Session<'m> {
             for t in 0..n {
                 rmsnorm_into(&mut b.act_dim[t], &b.x[t * dim..(t + 1) * dim], &l.ffn_norm, c.rms_eps);
             }
-            matmat(&mut b.gate[..n * ffn], &m.view(&l.w_gate), &b.act_dim[..n], &mut b.mm_scratch);
-            matmat(&mut b.up[..n * ffn], &m.view(&l.w_up), &b.act_dim[..n], &mut b.mm_scratch);
+            m.mm(&mut b.gate[..n * ffn], &l.w_gate, &b.act_dim[..n], &mut b.mm_scratch);
+            m.mm(&mut b.up[..n * ffn], &l.w_up, &b.act_dim[..n], &mut b.mm_scratch);
             for t in 0..n {
                 swiglu_into(
                     &mut b.act_ffn[t],
@@ -599,7 +636,7 @@ impl<'m> Session<'m> {
                     &b.up[t * ffn..(t + 1) * ffn],
                 );
             }
-            matmat(&mut b.tmp[..n * dim], &m.view(&l.w_down), &b.act_ffn[..n], &mut b.mm_scratch);
+            m.mm(&mut b.tmp[..n * dim], &l.w_down, &b.act_ffn[..n], &mut b.mm_scratch);
             for (x, d) in b.x[..n * dim].iter_mut().zip(&b.tmp[..n * dim]) {
                 *x += d;
             }
@@ -608,7 +645,7 @@ impl<'m> Session<'m> {
         if want_logits {
             let last = n - 1;
             rmsnorm_into(&mut self.act_dim, &b.x[last * dim..(last + 1) * dim], &m.out_norm, c.rms_eps);
-            matvec(&mut self.logits, &m.view(&m.output), &self.act_dim);
+            m.mv(&mut self.logits, &m.output, &self.act_dim);
         }
         self.pos += n;
     }
@@ -632,9 +669,9 @@ impl<'m> Session<'m> {
         for (li, l) in m.layers.iter().enumerate() {
             // ---- attention block
             rmsnorm_into(&mut self.act_dim, &self.x, &l.attn_norm, c.rms_eps);
-            matvec(&mut self.q, &m.view(&l.wq), &self.act_dim);
-            matvec(&mut self.k, &m.view(&l.wk), &self.act_dim);
-            matvec(&mut self.v, &m.view(&l.wv), &self.act_dim);
+            m.mv(&mut self.q, &l.wq, &self.act_dim);
+            m.mv(&mut self.k, &l.wk, &self.act_dim);
+            m.mv(&mut self.v, &l.wv, &self.act_dim);
             for (buf, bias) in [(&mut self.q, &l.bq), (&mut self.k, &l.bk), (&mut self.v, &l.bv)] {
                 if let Some(b) = bias {
                     for (o, bv) in buf.iter_mut().zip(b) {
@@ -697,24 +734,24 @@ impl<'m> Session<'m> {
             debug_assert_eq!(self.attn_out.len(), q_dim);
 
             self.act_q.set(&self.attn_out);
-            matvec(&mut self.tmp_dim, &m.view(&l.wo), &self.act_q);
+            m.mv(&mut self.tmp_dim, &l.wo, &self.act_q);
             for (x, d) in self.x.iter_mut().zip(&self.tmp_dim) {
                 *x += d;
             }
 
             // ---- feed-forward block (SwiGLU)
             rmsnorm_into(&mut self.act_dim, &self.x, &l.ffn_norm, c.rms_eps);
-            matvec(&mut self.gate, &m.view(&l.w_gate), &self.act_dim);
-            matvec(&mut self.up, &m.view(&l.w_up), &self.act_dim);
+            m.mv(&mut self.gate, &l.w_gate, &self.act_dim);
+            m.mv(&mut self.up, &l.w_up, &self.act_dim);
             swiglu_into(&mut self.act_ffn, &self.gate, &self.up);
-            matvec(&mut self.tmp_dim, &m.view(&l.w_down), &self.act_ffn);
+            m.mv(&mut self.tmp_dim, &l.w_down, &self.act_ffn);
             for (x, d) in self.x.iter_mut().zip(&self.tmp_dim) {
                 *x += d;
             }
         }
 
         rmsnorm_into(&mut self.act_dim, &self.x, &m.out_norm, c.rms_eps);
-        matvec(&mut self.logits, &m.view(&m.output), &self.act_dim);
+        m.mv(&mut self.logits, &m.output, &self.act_dim);
         self.pos += 1;
         Ok(&self.logits)
     }

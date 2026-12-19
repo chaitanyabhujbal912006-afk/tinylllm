@@ -21,15 +21,16 @@ USAGE:
   tinyllm info <model.gguf> [--tensors]
   tinyllm gen <model.gguf> -p <prompt> [-n 64] [--temp 0.8] [--top-k 40] [--top-p 0.95]
                            [--repeat-penalty 1.0] [--seed N] [--ctx N] [--threads N]
-                           [--kv-f16] [--no-bos] [--no-special] [--stats]
+                           [--kv-f16] [--repack] [--no-bos] [--no-special] [--stats]
   tinyllm chat <model.gguf> [--system TEXT] [-n 256] [--temp 0.8] [--top-k 40] [--top-p 0.95]
                             [--repeat-penalty 1.0] [--seed N] [--ctx N] [--threads N] [--kv-f16]
+                            [--repack]
   tinyllm tokenize <model.gguf> -p <text> [--no-bos] [--no-special]
   tinyllm logits <model.gguf> (--ids 1,2,3 | -p <text>) [--all] [--ctx N]
   tinyllm greedy <model.gguf> (--ids 1,2,3 | -p <text>) [-n 64] [--ctx N] [--threads N]
-  tinyllm bench <model.gguf> [--pp 64] [--tg 64] [--reps 3] [--threads N] [--kv-f16] [--json]
+  tinyllm bench <model.gguf> [--pp 64] [--tg 64] [--reps 3] [--threads N] [--kv-f16] [--repack] [--json]
   tinyllm serve <model.gguf> [--addr 127.0.0.1:8080] [--api-key KEY] [--ctx N]
-                             [--max-tokens N] [--model-name NAME] [--threads N] [--kv-f16]
+                             [--max-tokens N] [--model-name NAME] [--threads N] [--kv-f16] [--repack]
 
 The server reads TINYLLM_API_KEY if --api-key is not given.";
 
@@ -108,7 +109,7 @@ fn init_threads(args: &Args) -> Result<()> {
 
 fn load(args: &Args) -> Result<(Model, Tokenizer)> {
     let path = args.model_path()?;
-    let model = Model::open(path)?;
+    let model = Model::open_with_options(path, args.has("--repack"))?;
     let tok = Tokenizer::from_gguf(model.gguf())?;
     if tok.vocab_size() != model.cfg.vocab_size {
         return Err(Error::Format("tokenizer and model vocabulary sizes differ".into()));
@@ -251,7 +252,9 @@ fn cmd_greedy(args: &Args) -> Result<()> {
 fn cmd_bench(args: &Args) -> Result<()> {
     init_threads(args)?;
     let path = args.model_path()?;
-    let model = Model::open(path)?;
+    let repack = args.has("--repack");
+    let model = Model::open_with_options(path, repack)?;
+    let repacked_bytes = model.repacked_bytes();
     let (pp, tg, reps): (usize, usize, usize) =
         (args.num(&["--pp"], 64)?, args.num(&["--tg"], 64)?, args.num(&["--reps"], 3)?);
     let n_ctx = (pp + tg + 1).min(model.cfg.ctx_len);
@@ -278,11 +281,12 @@ fn cmd_bench(args: &Args) -> Result<()> {
         println!(
             "{}",
             serde_json::json!({"model": path, "kernels": quant::kernel_name(), "threads": rayon::current_num_threads(),
+                               "repack": repack, "repacked_bytes": repacked_bytes,
                                "pp_tokens": pp, "tg_tokens": tg, "pp_tok_s": best_pp, "tg_tok_s": best_tg})
         );
     } else {
-        println!("kernels={} threads={} | prefill {pp} tok: {best_pp:.1} tok/s | decode {tg} tok: {best_tg:.1} tok/s (best of {reps})",
-                 quant::kernel_name(), rayon::current_num_threads());
+        println!("kernels={} threads={} repack={} ({:.1} MiB) | prefill {pp} tok: {best_pp:.1} tok/s | decode {tg} tok: {best_tg:.1} tok/s (best of {reps})",
+                 quant::kernel_name(), rayon::current_num_threads(), repack, repacked_bytes as f64 / 1048576.0);
     }
     Ok(())
 }

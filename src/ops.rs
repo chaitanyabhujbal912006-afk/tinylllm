@@ -4,8 +4,10 @@ use crate::gguf::GgmlType;
 use crate::quant::{
     dequantize_row, dot1x4_q4_k_q8_k, dot1x4_q6_k_q8_k, dot2x4_q4_0_q8_0, dot2x4_q8_0_q8_0, dot4_f16_f32,
     dot4_f32_bytes, dot4_q4_0_q8_0, dot4_q4_k_q8_k, dot4_q6_k_q8_k, dot4_q8_0_q8_0, dot_f16_f32,
-    dot_f32_bytes, dot_q2_k_q8_k, dot_q3_k_q8_k, dot_q4_0_q8_0, dot_q4_k_q8_k, dot_q5_k_q8_k, dot_q6_k_q8_k,
-    dot_q8_0_q8_0, quantize_q8_0, quantize_q8_k, Q8_0_BYTES, Q8_K_BYTES, QK, QK_K,
+    dot_f32_bytes, dot_packed4_q4_0_q8_0, dot_packed4_q8_0_q8_0, dot_packed4x4_q4_0_q8_0,
+    dot_packed4x4_q8_0_q8_0, dot_q2_k_q8_k, dot_q3_k_q8_k, dot_q4_0_q8_0, dot_q4_k_q8_k, dot_q5_k_q8_k,
+    dot_q6_k_q8_k, dot_q8_0_q8_0, packed4_tile_bytes, quantize_q8_0, quantize_q8_k, Q8_0_BYTES, Q8_K_BYTES,
+    QK, QK_K,
 };
 use rayon::prelude::*;
 
@@ -78,6 +80,25 @@ const ROWS_PER_TASK: usize = 16;
 
 /// `out = W * act`. Parallelized over output rows for large matrices.
 pub fn matvec(out: &mut [f32], w: &WeightView, act: &Act) {
+    matvec_packed(out, w, act, None);
+}
+
+fn checked_packed_tile(
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    packed: Option<&[u8]>,
+) -> Option<(&[u8], usize)> {
+    let pw = packed?;
+    let tb = packed4_tile_bytes(ty, cols)?;
+    if rows % 4 != 0 || pw.len() < (rows / 4) * tb {
+        return None;
+    }
+    Some((pw, tb))
+}
+
+/// `out = W * act`, optionally reading from 4-row interleaved repacked weights.
+pub fn matvec_packed(out: &mut [f32], w: &WeightView, act: &Act, packed: Option<&[u8]>) {
     assert_eq!(out.len(), w.rows, "output length must equal weight rows");
     assert_eq!(act.x.len(), w.cols, "activation length must equal weight cols");
     let quantized = matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q8_0);
@@ -89,20 +110,35 @@ pub fn matvec(out: &mut [f32], w: &WeightView, act: &Act) {
     assert!(w.data.len() >= rb * w.rows, "weight data too short");
     let nb = w.cols / QK;
     let nb_k = w.cols / QK_K;
+    let repacked = checked_packed_tile(w.ty, w.rows, w.cols, packed);
 
     // Compute rows `[r0, r0 + out.len())` into `out`; Q4_0/Q8_0/Q4_K/Q6_K use 4-row kernels.
     let block = |r0: usize, out: &mut [f32]| {
         let mut k = 0;
         if quantized {
-            while k + 4 <= out.len() {
-                let wr = &w.data[(r0 + k) * rb..];
-                let d = if w.ty == GgmlType::Q8_0 {
-                    dot4_q8_0_q8_0(wr, rb, &act.q8, nb)
-                } else {
-                    dot4_q4_0_q8_0(wr, rb, &act.q8, nb)
-                };
-                out[k..k + 4].copy_from_slice(&d);
-                k += 4;
+            if let (Some((pw, tb)), true) = (repacked, r0 % 4 == 0) {
+                while k + 4 <= out.len() {
+                    let tile_idx = (r0 + k) / 4;
+                    let tile = &pw[tile_idx * tb..(tile_idx + 1) * tb];
+                    let d = if w.ty == GgmlType::Q8_0 {
+                        dot_packed4_q8_0_q8_0(tile, &act.q8, nb)
+                    } else {
+                        dot_packed4_q4_0_q8_0(tile, &act.q8, nb)
+                    };
+                    out[k..k + 4].copy_from_slice(&d);
+                    k += 4;
+                }
+            } else {
+                while k + 4 <= out.len() {
+                    let wr = &w.data[(r0 + k) * rb..];
+                    let d = if w.ty == GgmlType::Q8_0 {
+                        dot4_q8_0_q8_0(wr, rb, &act.q8, nb)
+                    } else {
+                        dot4_q4_0_q8_0(wr, rb, &act.q8, nb)
+                    };
+                    out[k..k + 4].copy_from_slice(&d);
+                    k += 4;
+                }
             }
         } else if matches!(w.ty, GgmlType::Q4_K | GgmlType::Q6_K) {
             while k + 4 <= out.len() {
@@ -172,10 +208,21 @@ fn dot_single(ty: GgmlType, wr: &[u8], act: &Act, nb: usize, nb_k: usize) -> f32
 /// is hot in L1, which is what makes prompt prefill much faster than `n` separate matvecs.
 /// `scratch` is a reusable buffer for the row-major intermediate result.
 pub fn matmat(out: &mut [f32], w: &WeightView, acts: &[Act], scratch: &mut Vec<f32>) {
+    matmat_packed(out, w, acts, scratch, None);
+}
+
+/// Batched `out[t] = W * acts[t]`, optionally reading from 4-row interleaved repacked weights.
+pub fn matmat_packed(
+    out: &mut [f32],
+    w: &WeightView,
+    acts: &[Act],
+    scratch: &mut Vec<f32>,
+    packed: Option<&[u8]>,
+) {
     let n = acts.len();
     assert!(n > 0);
     if n == 1 {
-        return matvec(out, w, &acts[0]);
+        return matvec_packed(out, w, &acts[0], packed);
     }
     assert_eq!(out.len(), n * w.rows, "output must hold n * rows values");
     let quantized = matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q8_0);
@@ -190,6 +237,7 @@ pub fn matmat(out: &mut [f32], w: &WeightView, acts: &[Act], scratch: &mut Vec<f
     assert!(w.data.len() >= rb * w.rows, "weight data too short");
     let nb = w.cols / QK;
     let nb_k = w.cols / QK_K;
+    let repacked = checked_packed_tile(w.ty, w.rows, w.cols, packed);
     scratch.clear();
     scratch.resize(w.rows * n, 0.0);
 
@@ -198,47 +246,86 @@ pub fn matmat(out: &mut [f32], w: &WeightView, acts: &[Act], scratch: &mut Vec<f
         let m = chunk.len() / n;
         let mut k = 0;
         if quantized {
-            if n >= 4 {
-                while k + 2 <= m {
-                    let wr = &w.data[(r0 + k) * rb..];
+            if let (Some((pw, tb)), true) = (repacked, r0 % 4 == 0) {
+                while k + 4 <= m {
+                    let tile_idx = (r0 + k) / 4;
+                    let tile = &pw[tile_idx * tb..(tile_idx + 1) * tb];
                     let mut t = 0;
-                    while t + 4 <= n {
-                        let xs = [
-                            acts[t].q8.as_slice(),
-                            acts[t + 1].q8.as_slice(),
-                            acts[t + 2].q8.as_slice(),
-                            acts[t + 3].q8.as_slice(),
-                        ];
-                        let d = if w.ty == GgmlType::Q8_0 {
-                            dot2x4_q8_0_q8_0(wr, rb, xs, nb)
-                        } else {
-                            dot2x4_q4_0_q8_0(wr, rb, xs, nb)
-                        };
-                        chunk[k * n + t..k * n + t + 4].copy_from_slice(&d[0]);
-                        chunk[(k + 1) * n + t..(k + 1) * n + t + 4].copy_from_slice(&d[1]);
-                        t += 4;
+                    if n >= 4 {
+                        while t + 4 <= n {
+                            let xs = [
+                                acts[t].q8.as_slice(),
+                                acts[t + 1].q8.as_slice(),
+                                acts[t + 2].q8.as_slice(),
+                                acts[t + 3].q8.as_slice(),
+                            ];
+                            let d = if w.ty == GgmlType::Q8_0 {
+                                dot_packed4x4_q8_0_q8_0(tile, xs, nb)
+                            } else {
+                                dot_packed4x4_q4_0_q8_0(tile, xs, nb)
+                            };
+                            for (j, row_vals) in d.iter().enumerate() {
+                                chunk[(k + j) * n + t..(k + j) * n + t + 4].copy_from_slice(row_vals);
+                            }
+                            t += 4;
+                        }
                     }
                     while t < n {
-                        chunk[k * n + t] = dot_single(w.ty, wr, &acts[t], nb, nb_k);
-                        chunk[(k + 1) * n + t] = dot_single(w.ty, &wr[rb..], &acts[t], nb, nb_k);
+                        let d = if w.ty == GgmlType::Q8_0 {
+                            dot_packed4_q8_0_q8_0(tile, &acts[t].q8, nb)
+                        } else {
+                            dot_packed4_q4_0_q8_0(tile, &acts[t].q8, nb)
+                        };
+                        for (j, dv) in d.iter().enumerate() {
+                            chunk[(k + j) * n + t] = *dv;
+                        }
                         t += 1;
                     }
-                    k += 2;
+                    k += 4;
                 }
-            }
-            while k + 4 <= m {
-                let wr = &w.data[(r0 + k) * rb..];
-                for (t, a) in acts.iter().enumerate() {
-                    let d = if w.ty == GgmlType::Q8_0 {
-                        dot4_q8_0_q8_0(wr, rb, &a.q8, nb)
-                    } else {
-                        dot4_q4_0_q8_0(wr, rb, &a.q8, nb)
-                    };
-                    for (j, dv) in d.iter().enumerate() {
-                        chunk[(k + j) * n + t] = *dv;
+            } else {
+                if n >= 4 {
+                    while k + 2 <= m {
+                        let wr = &w.data[(r0 + k) * rb..];
+                        let mut t = 0;
+                        while t + 4 <= n {
+                            let xs = [
+                                acts[t].q8.as_slice(),
+                                acts[t + 1].q8.as_slice(),
+                                acts[t + 2].q8.as_slice(),
+                                acts[t + 3].q8.as_slice(),
+                            ];
+                            let d = if w.ty == GgmlType::Q8_0 {
+                                dot2x4_q8_0_q8_0(wr, rb, xs, nb)
+                            } else {
+                                dot2x4_q4_0_q8_0(wr, rb, xs, nb)
+                            };
+                            chunk[k * n + t..k * n + t + 4].copy_from_slice(&d[0]);
+                            chunk[(k + 1) * n + t..(k + 1) * n + t + 4].copy_from_slice(&d[1]);
+                            t += 4;
+                        }
+                        while t < n {
+                            chunk[k * n + t] = dot_single(w.ty, wr, &acts[t], nb, nb_k);
+                            chunk[(k + 1) * n + t] = dot_single(w.ty, &wr[rb..], &acts[t], nb, nb_k);
+                            t += 1;
+                        }
+                        k += 2;
                     }
                 }
-                k += 4;
+                while k + 4 <= m {
+                    let wr = &w.data[(r0 + k) * rb..];
+                    for (t, a) in acts.iter().enumerate() {
+                        let d = if w.ty == GgmlType::Q8_0 {
+                            dot4_q8_0_q8_0(wr, rb, &a.q8, nb)
+                        } else {
+                            dot4_q4_0_q8_0(wr, rb, &a.q8, nb)
+                        };
+                        for (j, dv) in d.iter().enumerate() {
+                            chunk[(k + j) * n + t] = *dv;
+                        }
+                    }
+                    k += 4;
+                }
             }
         } else if matches!(w.ty, GgmlType::Q4_K | GgmlType::Q6_K) {
             if n >= 4 {
