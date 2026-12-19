@@ -2,10 +2,10 @@
 
 use crate::gguf::GgmlType;
 use crate::quant::{
-    dequantize_row, dot1x4_q4_k_q8_k, dot1x4_q6_k_q8_k, dot2x4_q4_0_q8_0, dot2x4_q8_0_q8_0, dot4_q4_0_q8_0,
-    dot4_q4_k_q8_k, dot4_q6_k_q8_k, dot4_q8_0_q8_0, dot_f16_f32, dot_f32_bytes, dot_q2_k_q8_k, dot_q3_k_q8_k,
-    dot_q4_0_q8_0, dot_q4_k_q8_k, dot_q5_k_q8_k, dot_q6_k_q8_k, dot_q8_0_q8_0, quantize_q8_0, quantize_q8_k,
-    Q8_0_BYTES, Q8_K_BYTES, QK, QK_K,
+    dequantize_row, dot1x4_q4_k_q8_k, dot1x4_q6_k_q8_k, dot2x4_q4_0_q8_0, dot2x4_q8_0_q8_0, dot4_f16_f32,
+    dot4_f32_bytes, dot4_q4_0_q8_0, dot4_q4_k_q8_k, dot4_q6_k_q8_k, dot4_q8_0_q8_0, dot_f16_f32,
+    dot_f32_bytes, dot_q2_k_q8_k, dot_q3_k_q8_k, dot_q4_0_q8_0, dot_q4_k_q8_k, dot_q5_k_q8_k, dot_q6_k_q8_k,
+    dot_q8_0_q8_0, quantize_q8_0, quantize_q8_k, Q8_0_BYTES, Q8_K_BYTES, QK, QK_K,
 };
 use rayon::prelude::*;
 
@@ -111,6 +111,17 @@ pub fn matvec(out: &mut [f32], w: &WeightView, act: &Act) {
                     dot4_q4_k_q8_k(wr, rb, &act.q8k, nb_k)
                 } else {
                     dot4_q6_k_q8_k(wr, rb, &act.q8k, nb_k)
+                };
+                out[k..k + 4].copy_from_slice(&d);
+                k += 4;
+            }
+        } else if matches!(w.ty, GgmlType::F32 | GgmlType::F16) {
+            while k + 4 <= out.len() {
+                let wr = &w.data[(r0 + k) * rb..];
+                let d = if w.ty == GgmlType::F32 {
+                    dot4_f32_bytes(wr, rb, &act.x)
+                } else {
+                    dot4_f16_f32(wr, rb, &act.x)
                 };
                 out[k..k + 4].copy_from_slice(&d);
                 k += 4;
@@ -271,6 +282,21 @@ pub fn matmat(out: &mut [f32], w: &WeightView, acts: &[Act], scratch: &mut Vec<f
                     }
                     k += 4;
                 }
+            }
+        } else if matches!(w.ty, GgmlType::F32 | GgmlType::F16) {
+            while k + 4 <= m {
+                let wr = &w.data[(r0 + k) * rb..];
+                for (t, a) in acts.iter().enumerate() {
+                    let d = if w.ty == GgmlType::F32 {
+                        dot4_f32_bytes(wr, rb, &a.x)
+                    } else {
+                        dot4_f16_f32(wr, rb, &a.x)
+                    };
+                    for (j, dv) in d.iter().enumerate() {
+                        chunk[(k + j) * n + t] = *dv;
+                    }
+                }
+                k += 4;
             }
         }
         while k < m {

@@ -798,6 +798,12 @@ mod avx2 {
         assert!(w.len() >= 3 * row_bytes + nblocks * Q8_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
         let mut acc = [_mm256_setzero_ps(); 4];
         for b in 0..nblocks {
+            if b + 2 < nblocks {
+                let pf_off = (b + 2) * Q8_0_BYTES;
+                for r in 0..4 {
+                    _mm_prefetch::<_MM_HINT_T0>(w.as_ptr().add(r * row_bytes + pf_off) as *const i8);
+                }
+            }
             let xp = x.as_ptr().add(b * Q8_0_BYTES);
             let xv = _mm256_loadu_si256(xp.add(2) as *const __m256i);
             for (r, a) in acc.iter_mut().enumerate() {
@@ -908,6 +914,12 @@ mod avx2 {
         assert!(w.len() >= 3 * row_bytes + nblocks * Q4_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
         let mut acc = [_mm256_setzero_ps(); 4];
         for b in 0..nblocks {
+            if b + 2 < nblocks {
+                let pf_off = (b + 2) * Q4_0_BYTES;
+                for r in 0..4 {
+                    _mm_prefetch::<_MM_HINT_T0>(w.as_ptr().add(r * row_bytes + pf_off) as *const i8);
+                }
+            }
             let xp = x.as_ptr().add(b * Q8_0_BYTES);
             let xv = _mm256_loadu_si256(xp.add(2) as *const __m256i);
             for (r, a) in acc.iter_mut().enumerate() {
@@ -1390,6 +1402,12 @@ mod avx2 {
         let mut acc_m = [_mm_setzero_ps(); 4];
 
         for b in 0..nblocks {
+            if b + 1 < nblocks {
+                let pf_off = (b + 1) * Q4_K_BYTES;
+                for r in 0..4 {
+                    _mm_prefetch::<_MM_HINT_T0>(w.as_ptr().add(r * row_bytes + pf_off) as *const i8);
+                }
+            }
             let xb = &x[b * Q8_K_BYTES..(b + 1) * Q8_K_BYTES];
             let dx = rd_f32(&xb[0..4]);
             let q8sums = _mm256_loadu_si256(xb.as_ptr().add(260) as *const __m256i);
@@ -1515,6 +1533,12 @@ mod avx2 {
         let mut acc = [_mm256_setzero_ps(); 4];
 
         for b in 0..nblocks {
+            if b + 1 < nblocks {
+                let pf_off = (b + 1) * Q6_K_BYTES;
+                for r in 0..4 {
+                    _mm_prefetch::<_MM_HINT_T0>(w.as_ptr().add(r * row_bytes + pf_off) as *const i8);
+                }
+            }
             let xb = &x[b * Q8_K_BYTES..(b + 1) * Q8_K_BYTES];
             let dx = rd_f32(&xb[0..4]);
             let q8sums = _mm256_loadu_si256(xb.as_ptr().add(260) as *const __m256i);
@@ -1692,6 +1716,134 @@ mod avx2 {
             }
         }
         [hsum(acc[0]), hsum(acc[1]), hsum(acc[2]), hsum(acc[3])]
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_f32_bytes(w: &[u8], x: &[f32]) -> f32 {
+        let n = x.len();
+        assert!(w.len() >= n * 4);
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut i = 0;
+        let wp = w.as_ptr();
+        let xp = x.as_ptr();
+        while i + 16 <= n {
+            let w0 = _mm256_loadu_ps(wp.add(i * 4) as *const f32);
+            let x0 = _mm256_loadu_ps(xp.add(i));
+            a0 = _mm256_fmadd_ps(w0, x0, a0);
+            let w1 = _mm256_loadu_ps(wp.add((i + 8) * 4) as *const f32);
+            let x1 = _mm256_loadu_ps(xp.add(i + 8));
+            a1 = _mm256_fmadd_ps(w1, x1, a1);
+            i += 16;
+        }
+        if i + 8 <= n {
+            let w0 = _mm256_loadu_ps(wp.add(i * 4) as *const f32);
+            let x0 = _mm256_loadu_ps(xp.add(i));
+            a0 = _mm256_fmadd_ps(w0, x0, a0);
+            i += 8;
+        }
+        let mut s = hsum(_mm256_add_ps(a0, a1));
+        while i < n {
+            let c = &w[i * 4..i * 4 + 4];
+            s += f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * x[i];
+            i += 1;
+        }
+        s
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot4_f32_bytes(w: &[u8], row_bytes: usize, x: &[f32]) -> [f32; 4] {
+        let n = x.len();
+        if n == 0 {
+            return [0.0; 4];
+        }
+        assert!(w.len() >= 3 * row_bytes + n * 4);
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut i = 0;
+        let wp = w.as_ptr();
+        let xp = x.as_ptr();
+        while i + 8 <= n {
+            let xv = _mm256_loadu_ps(xp.add(i));
+            for (r, a) in acc.iter_mut().enumerate() {
+                let wv = _mm256_loadu_ps(wp.add(r * row_bytes + i * 4) as *const f32);
+                *a = _mm256_fmadd_ps(wv, xv, *a);
+            }
+            i += 8;
+        }
+        let mut out = [hsum(acc[0]), hsum(acc[1]), hsum(acc[2]), hsum(acc[3])];
+        while i < n {
+            let xv = x[i];
+            for (r, o) in out.iter_mut().enumerate() {
+                let off = r * row_bytes + i * 4;
+                *o += f32::from_le_bytes([w[off], w[off + 1], w[off + 2], w[off + 3]]) * xv;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_f16_f32(w: &[u8], x: &[f32]) -> f32 {
+        let n = x.len();
+        assert!(w.len() >= n * 2);
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut i = 0;
+        let wp = w.as_ptr();
+        let xp = x.as_ptr();
+        while i + 16 <= n {
+            let w0 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(i * 2) as *const __m128i));
+            let x0 = _mm256_loadu_ps(xp.add(i));
+            a0 = _mm256_fmadd_ps(w0, x0, a0);
+            let w1 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add((i + 8) * 2) as *const __m128i));
+            let x1 = _mm256_loadu_ps(xp.add(i + 8));
+            a1 = _mm256_fmadd_ps(w1, x1, a1);
+            i += 16;
+        }
+        if i + 8 <= n {
+            let w0 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(i * 2) as *const __m128i));
+            let x0 = _mm256_loadu_ps(xp.add(i));
+            a0 = _mm256_fmadd_ps(w0, x0, a0);
+            i += 8;
+        }
+        let mut s = hsum(_mm256_add_ps(a0, a1));
+        while i < n {
+            let c = &w[i * 2..i * 2 + 2];
+            s += super::f16_to_f32(u16::from_le_bytes([c[0], c[1]])) * x[i];
+            i += 1;
+        }
+        s
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot4_f16_f32(w: &[u8], row_bytes: usize, x: &[f32]) -> [f32; 4] {
+        let n = x.len();
+        if n == 0 {
+            return [0.0; 4];
+        }
+        assert!(w.len() >= 3 * row_bytes + n * 2);
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut i = 0;
+        let wp = w.as_ptr();
+        let xp = x.as_ptr();
+        while i + 8 <= n {
+            let xv = _mm256_loadu_ps(xp.add(i));
+            for (r, a) in acc.iter_mut().enumerate() {
+                let wv = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(r * row_bytes + i * 2) as *const __m128i));
+                *a = _mm256_fmadd_ps(wv, xv, *a);
+            }
+            i += 8;
+        }
+        let mut out = [hsum(acc[0]), hsum(acc[1]), hsum(acc[2]), hsum(acc[3])];
+        while i < n {
+            let xv = x[i];
+            for (r, o) in out.iter_mut().enumerate() {
+                let off = r * row_bytes + i * 2;
+                *o += super::f16_to_f32(u16::from_le_bytes([w[off], w[off + 1]])) * xv;
+            }
+            i += 1;
+        }
+        out
     }
 }
 
@@ -1905,6 +2057,16 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 /// Dot of an `F16` weight row (raw bytes) with an `f32` vector.
 #[inline]
 pub fn dot_f16_f32(w: &[u8], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: feature presence checked just above; slice lengths asserted inside.
+        return unsafe { avx2::dot_f16_f32(w, x) };
+    }
+    dot_f16_f32_scalar(w, x)
+}
+
+#[inline]
+pub fn dot_f16_f32_scalar(w: &[u8], x: &[f32]) -> f32 {
     let mut s = 0f32;
     for (c, xv) in w.chunks_exact(2).zip(x) {
         s += f16_to_f32(u16::from_le_bytes([c[0], c[1]])) * xv;
@@ -1912,14 +2074,46 @@ pub fn dot_f16_f32(w: &[u8], x: &[f32]) -> f32 {
     s
 }
 
+/// Dot products of four consecutive `F16` weight rows (stride `row_bytes`) with an `f32` vector.
+#[inline]
+pub fn dot4_f16_f32(w: &[u8], row_bytes: usize, x: &[f32]) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: feature presence checked just above; slice lengths asserted inside.
+        return unsafe { avx2::dot4_f16_f32(w, row_bytes, x) };
+    }
+    std::array::from_fn(|r| dot_f16_f32_scalar(&w[r * row_bytes..], x))
+}
+
 /// Dot of an `F32` weight row (raw bytes) with an `f32` vector.
 #[inline]
 pub fn dot_f32_bytes(w: &[u8], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: feature presence checked just above; slice lengths asserted inside.
+        return unsafe { avx2::dot_f32_bytes(w, x) };
+    }
+    dot_f32_bytes_scalar(w, x)
+}
+
+#[inline]
+pub fn dot_f32_bytes_scalar(w: &[u8], x: &[f32]) -> f32 {
     let mut s = 0f32;
     for (c, xv) in w.chunks_exact(4).zip(x) {
         s += f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * xv;
     }
     s
+}
+
+/// Dot products of four consecutive `F32` weight rows (stride `row_bytes`) with an `f32` vector.
+#[inline]
+pub fn dot4_f32_bytes(w: &[u8], row_bytes: usize, x: &[f32]) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: feature presence checked just above; slice lengths asserted inside.
+        return unsafe { avx2::dot4_f32_bytes(w, row_bytes, x) };
+    }
+    std::array::from_fn(|r| dot_f32_bytes_scalar(&w[r * row_bytes..], x))
 }
 
 #[cfg(test)]
@@ -2399,6 +2593,33 @@ mod tests {
                 let s6 = dot_q6_k_q8_k_scalar(&w6[..rb6], xs[tok], nb);
                 assert!((t4[tok] - s4).abs() <= 1e-3 * s4.abs().max(1.0));
                 assert!((t6[tok] - s6).abs() <= 1e-3 * s6.abs().max(1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn f16_and_f32_dot4_match_scalar() {
+        let mut r = Lcg(31415);
+        for cols in [5usize, 8, 23, 64] {
+            let x: Vec<f32> = (0..cols).map(|_| r.f()).collect();
+            let mut wf32 = Vec::with_capacity(4 * cols * 4);
+            let mut wf16 = Vec::with_capacity(4 * cols * 2);
+            for _ in 0..4 * cols {
+                let v = r.f();
+                wf32.extend(v.to_le_bytes());
+                wf16.extend(f32_to_f16(v).to_le_bytes());
+            }
+            let d4_32 = dot4_f32_bytes(&wf32, cols * 4, &x);
+            let d4_16 = dot4_f16_f32(&wf16, cols * 2, &x);
+            for row in 0..4 {
+                let s32 = dot_f32_bytes_scalar(&wf32[row * cols * 4..], &x);
+                let s16 = dot_f16_f32_scalar(&wf16[row * cols * 2..], &x);
+                let d1_32 = dot_f32_bytes(&wf32[row * cols * 4..(row + 1) * cols * 4], &x);
+                let d1_16 = dot_f16_f32(&wf16[row * cols * 2..(row + 1) * cols * 2], &x);
+                assert!((d4_32[row] - s32).abs() <= 1e-4 * s32.abs().max(1.0));
+                assert!((d1_32 - s32).abs() <= 1e-4 * s32.abs().max(1.0));
+                assert!((d4_16[row] - s16).abs() <= 1e-4 * s16.abs().max(1.0));
+                assert!((d1_16 - s16).abs() <= 1e-4 * s16.abs().max(1.0));
             }
         }
     }
