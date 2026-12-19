@@ -2006,6 +2006,275 @@ mod avx2 {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", tinyllm_avx512))]
+#[allow(clippy::incompatible_msrv)]
+mod avxvnni {
+    use super::{Q4_0_BYTES, Q8_0_BYTES};
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn hsum(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm_add_ps(_mm256_castps256_ps128(v), hi);
+        let shuf = _mm_movehdup_ps(lo);
+        let sums = _mm_add_ps(lo, shuf);
+        _mm_cvtss_f32(_mm_add_ss(sums, _mm_movehl_ps(shuf, sums)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,f16c")]
+    unsafe fn scale2(wp: *const u8, xp: *const u8) -> __m256 {
+        let hw = (wp as *const u16).read_unaligned() as u32;
+        let hx = (xp as *const u16).read_unaligned() as u32;
+        let v = _mm_cvtph_ps(_mm_cvtsi32_si128((hw | (hx << 16)) as i32));
+        let d = _mm_mul_ss(v, _mm_shuffle_ps(v, v, 1));
+        _mm256_set1_ps(_mm_cvtss_f32(d))
+    }
+
+    /// 8-lane `i32` partial sums matching `vpdpbusd`'s 4-element groups.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn lane_sums_i8(x: __m256i) -> __m256i {
+        let s16 = _mm256_maddubs_epi16(_mm256_set1_epi8(1), x);
+        _mm256_madd_epi16(s16, _mm256_set1_epi16(1))
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+    pub unsafe fn dot_q4_0_q8_0(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+        assert!(w.len() >= nblocks * Q4_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
+        let mask = _mm_set1_epi8(0x0f);
+        let mut acc = _mm256_setzero_ps();
+        for b in 0..nblocks {
+            let wp = w.as_ptr().add(b * Q4_0_BYTES);
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let raw = _mm_loadu_si128(wp.add(2) as *const __m128i);
+            let wu = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), mask), _mm_and_si128(raw, mask));
+            let xv = _mm256_loadu_si256(xp.add(2) as *const __m256i);
+            let x_bias = _mm256_slli_epi32::<3>(lane_sums_i8(xv));
+            let p = _mm256_sub_epi32(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), wu, xv), x_bias);
+            acc = _mm256_fmadd_ps(scale2(wp, xp), _mm256_cvtepi32_ps(p), acc);
+        }
+        hsum(acc)
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+    pub unsafe fn dot4_q4_0_q8_0(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [f32; 4] {
+        assert!(w.len() >= 3 * row_bytes + nblocks * Q4_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
+        let mask = _mm_set1_epi8(0x0f);
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for b in 0..nblocks {
+            if b + 2 < nblocks {
+                let pf_off = (b + 2) * Q4_0_BYTES;
+                for r in 0..4 {
+                    _mm_prefetch::<_MM_HINT_T0>(w.as_ptr().add(r * row_bytes + pf_off) as *const i8);
+                }
+            }
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let xv = _mm256_loadu_si256(xp.add(2) as *const __m256i);
+            let x_bias = _mm256_slli_epi32::<3>(lane_sums_i8(xv));
+            for (r, a) in acc.iter_mut().enumerate() {
+                let wp = w.as_ptr().add(r * row_bytes + b * Q4_0_BYTES);
+                let raw = _mm_loadu_si128(wp.add(2) as *const __m128i);
+                let wu =
+                    _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), mask), _mm_and_si128(raw, mask));
+                let p = _mm256_sub_epi32(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), wu, xv), x_bias);
+                *a = _mm256_fmadd_ps(scale2(wp, xp), _mm256_cvtepi32_ps(p), *a);
+            }
+        }
+        [hsum(acc[0]), hsum(acc[1]), hsum(acc[2]), hsum(acc[3])]
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+    pub unsafe fn dot_packed4_q4_0_q8_0(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4] {
+        const TILE: usize = 72;
+        assert!(w_tile.len() >= nblocks * TILE && x.len() >= nblocks * Q8_0_BYTES);
+        let mask = _mm_set1_epi8(0x0f);
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for b in 0..nblocks {
+            if b + 2 < nblocks {
+                _mm_prefetch::<_MM_HINT_T0>(w_tile.as_ptr().add((b + 2) * TILE) as *const i8);
+            }
+            let wp = w_tile.as_ptr().add(b * TILE);
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = super::f16_to_f32((xp as *const u16).read_unaligned());
+            let dw_v = _mm_cvtph_ps(_mm_loadl_epi64(wp as *const __m128i));
+            let mut dw = [0.0f32; 4];
+            _mm_storeu_ps(dw.as_mut_ptr(), _mm_mul_ps(dw_v, _mm_set1_ps(dx)));
+            let xv = _mm256_loadu_si256(xp.add(2) as *const __m256i);
+            let x_bias = _mm256_slli_epi32::<3>(lane_sums_i8(xv));
+            let qs = wp.add(8);
+            for (r, a) in acc.iter_mut().enumerate() {
+                let raw = _mm_loadu_si128(qs.add(r * 16) as *const __m128i);
+                let wu =
+                    _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), mask), _mm_and_si128(raw, mask));
+                let p = _mm256_sub_epi32(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), wu, xv), x_bias);
+                *a = _mm256_fmadd_ps(_mm256_set1_ps(dw[r]), _mm256_cvtepi32_ps(p), *a);
+            }
+        }
+        [hsum(acc[0]), hsum(acc[1]), hsum(acc[2]), hsum(acc[3])]
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", tinyllm_avx512))]
+#[allow(clippy::incompatible_msrv)]
+mod avx512 {
+    use super::{Q4_0_BYTES, Q8_0_BYTES};
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum_i32_256(v: __m256i) -> i32 {
+        let hi = _mm256_extracti128_si256::<1>(v);
+        let sum128 = _mm_add_epi32(_mm256_castsi256_si128(v), hi);
+        let sum64 = _mm_add_epi32(sum128, _mm_unpackhi_epi64(sum128, sum128));
+        let sum32 = _mm_add_epi32(sum64, _mm_shuffle_epi32::<0x01>(sum64));
+        _mm_cvtsi128_si32(sum32)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn sum_i8_32(x: __m256i) -> i32 {
+        let ones8 = _mm256_set1_epi8(1);
+        let ones16 = _mm256_set1_epi16(1);
+        let s16 = _mm256_maddubs_epi16(ones8, x);
+        hsum_i32_256(_mm256_madd_epi16(s16, ones16))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    unsafe fn dpbusd_two_rows(w_lo: __m256i, w_hi: __m256i, x512: __m512i) -> (i32, i32) {
+        let w512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(w_lo), w_hi);
+        let p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512, x512);
+        let lo = hsum_i32_256(_mm512_castsi512_si256(p));
+        let hi = hsum_i32_256(_mm512_extracti64x4_epi64::<1>(p));
+        (lo, hi)
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni,fma,f16c")]
+    pub unsafe fn dot4_q8_0_q8_0(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [f32; 4] {
+        assert!(w.len() >= 3 * row_bytes + nblocks * Q8_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
+        let bias = _mm256_set1_epi8(-128i8);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nblocks {
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = super::f16_to_f32((xp as *const u16).read_unaligned());
+            let xv = _mm256_loadu_si256(xp.add(2) as *const __m256i);
+            let x512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(xv), xv);
+            let x_bias = 128 * sum_i8_32(xv);
+            for pair in 0..2 {
+                let r0 = pair * 2;
+                let r1 = r0 + 1;
+                let wp0 = w.as_ptr().add(r0 * row_bytes + b * Q8_0_BYTES);
+                let wp1 = w.as_ptr().add(r1 * row_bytes + b * Q8_0_BYTES);
+                let w0 = _mm256_xor_si256(_mm256_loadu_si256(wp0.add(2) as *const __m256i), bias);
+                let w1 = _mm256_xor_si256(_mm256_loadu_si256(wp1.add(2) as *const __m256i), bias);
+                let (p0, p1) = dpbusd_two_rows(w0, w1, x512);
+                acc[r0] +=
+                    super::f16_to_f32((wp0 as *const u16).read_unaligned()) * dx * (p0 - x_bias) as f32;
+                acc[r1] +=
+                    super::f16_to_f32((wp1 as *const u16).read_unaligned()) * dx * (p1 - x_bias) as f32;
+            }
+        }
+        acc
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni,fma,f16c")]
+    pub unsafe fn dot4_q4_0_q8_0(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [f32; 4] {
+        assert!(w.len() >= 3 * row_bytes + nblocks * Q4_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
+        let mask = _mm_set1_epi8(0x0f);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nblocks {
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = super::f16_to_f32((xp as *const u16).read_unaligned());
+            let xv = _mm256_loadu_si256(xp.add(2) as *const __m256i);
+            let x512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(xv), xv);
+            let x_bias = 8 * sum_i8_32(xv);
+            for pair in 0..2 {
+                let r0 = pair * 2;
+                let r1 = r0 + 1;
+                let wp0 = w.as_ptr().add(r0 * row_bytes + b * Q4_0_BYTES);
+                let wp1 = w.as_ptr().add(r1 * row_bytes + b * Q4_0_BYTES);
+                let raw0 = _mm_loadu_si128(wp0.add(2) as *const __m128i);
+                let raw1 = _mm_loadu_si128(wp1.add(2) as *const __m128i);
+                let w0 =
+                    _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw0, 4), mask), _mm_and_si128(raw0, mask));
+                let w1 =
+                    _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw1, 4), mask), _mm_and_si128(raw1, mask));
+                let (p0, p1) = dpbusd_two_rows(w0, w1, x512);
+                acc[r0] +=
+                    super::f16_to_f32((wp0 as *const u16).read_unaligned()) * dx * (p0 - x_bias) as f32;
+                acc[r1] +=
+                    super::f16_to_f32((wp1 as *const u16).read_unaligned()) * dx * (p1 - x_bias) as f32;
+            }
+        }
+        acc
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni,fma,f16c")]
+    pub unsafe fn dot_packed4_q8_0_q8_0(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4] {
+        const TILE: usize = 136;
+        assert!(w_tile.len() >= nblocks * TILE && x.len() >= nblocks * Q8_0_BYTES);
+        let bias = _mm256_set1_epi8(-128i8);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nblocks {
+            let wp = w_tile.as_ptr().add(b * TILE);
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = super::f16_to_f32((xp as *const u16).read_unaligned());
+            let dw_v = _mm_cvtph_ps(_mm_loadl_epi64(wp as *const __m128i));
+            let mut dw = [0.0f32; 4];
+            _mm_storeu_ps(dw.as_mut_ptr(), _mm_mul_ps(dw_v, _mm_set1_ps(dx)));
+            let xv = _mm256_loadu_si256(xp.add(2) as *const __m256i);
+            let x512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(xv), xv);
+            let x_bias = 128 * sum_i8_32(xv);
+            let qs = wp.add(8);
+            let w0 = _mm256_xor_si256(_mm256_loadu_si256(qs as *const __m256i), bias);
+            let w1 = _mm256_xor_si256(_mm256_loadu_si256(qs.add(32) as *const __m256i), bias);
+            let w2 = _mm256_xor_si256(_mm256_loadu_si256(qs.add(64) as *const __m256i), bias);
+            let w3 = _mm256_xor_si256(_mm256_loadu_si256(qs.add(96) as *const __m256i), bias);
+            let (p0, p1) = dpbusd_two_rows(w0, w1, x512);
+            let (p2, p3) = dpbusd_two_rows(w2, w3, x512);
+            acc[0] += dw[0] * (p0 - x_bias) as f32;
+            acc[1] += dw[1] * (p1 - x_bias) as f32;
+            acc[2] += dw[2] * (p2 - x_bias) as f32;
+            acc[3] += dw[3] * (p3 - x_bias) as f32;
+        }
+        acc
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni,fma,f16c")]
+    pub unsafe fn dot_packed4_q4_0_q8_0(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4] {
+        const TILE: usize = 72;
+        assert!(w_tile.len() >= nblocks * TILE && x.len() >= nblocks * Q8_0_BYTES);
+        let mask = _mm_set1_epi8(0x0f);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nblocks {
+            let wp = w_tile.as_ptr().add(b * TILE);
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = super::f16_to_f32((xp as *const u16).read_unaligned());
+            let dw_v = _mm_cvtph_ps(_mm_loadl_epi64(wp as *const __m128i));
+            let mut dw = [0.0f32; 4];
+            _mm_storeu_ps(dw.as_mut_ptr(), _mm_mul_ps(dw_v, _mm_set1_ps(dx)));
+            let xv = _mm256_loadu_si256(xp.add(2) as *const __m256i);
+            let x512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(xv), xv);
+            let x_bias = 8 * sum_i8_32(xv);
+            let qs = wp.add(8);
+            let mut w_rows = [_mm256_setzero_si256(); 4];
+            for (r, wr) in w_rows.iter_mut().enumerate() {
+                let raw = _mm_loadu_si128(qs.add(r * 16) as *const __m128i);
+                *wr = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), mask), _mm_and_si128(raw, mask));
+            }
+            let (p0, p1) = dpbusd_two_rows(w_rows[0], w_rows[1], x512);
+            let (p2, p3) = dpbusd_two_rows(w_rows[2], w_rows[3], x512);
+            acc[0] += dw[0] * (p0 - x_bias) as f32;
+            acc[1] += dw[1] * (p1 - x_bias) as f32;
+            acc[2] += dw[2] * (p2 - x_bias) as f32;
+            acc[3] += dw[3] * (p3 - x_bias) as f32;
+        }
+        acc
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use super::{rd_f16, Q4_0_BYTES, Q8_0_BYTES};
@@ -2321,6 +2590,7 @@ mod neon {
     }
 
     #[cfg(tinyllm_neon_dotprod)]
+    #[allow(clippy::incompatible_msrv)]
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn dot_q8_0_q8_0_dp(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
         assert!(w.len() >= nblocks * Q8_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
@@ -2340,6 +2610,7 @@ mod neon {
     }
 
     #[cfg(tinyllm_neon_dotprod)]
+    #[allow(clippy::incompatible_msrv)]
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn dot4_q8_0_q8_0_dp(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [f32; 4] {
         assert!(w.len() >= 3 * row_bytes + nblocks * Q8_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
@@ -2362,6 +2633,7 @@ mod neon {
     }
 
     #[cfg(tinyllm_neon_dotprod)]
+    #[allow(clippy::incompatible_msrv)]
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn dot2x4_q8_0_q8_0_dp(
         w: &[u8],
@@ -2395,6 +2667,7 @@ mod neon {
     }
 
     #[cfg(tinyllm_neon_dotprod)]
+    #[allow(clippy::incompatible_msrv)]
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn dot_q4_0_q8_0_dp(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
         assert!(w.len() >= nblocks * Q4_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
@@ -2413,6 +2686,7 @@ mod neon {
     }
 
     #[cfg(tinyllm_neon_dotprod)]
+    #[allow(clippy::incompatible_msrv)]
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn dot4_q4_0_q8_0_dp(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [f32; 4] {
         assert!(w.len() >= 3 * row_bytes + nblocks * Q4_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
@@ -2434,6 +2708,7 @@ mod neon {
     }
 
     #[cfg(tinyllm_neon_dotprod)]
+    #[allow(clippy::incompatible_msrv)]
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn dot2x4_q4_0_q8_0_dp(
         w: &[u8],
@@ -2465,6 +2740,7 @@ mod neon {
     }
 
     #[cfg(tinyllm_neon_dotprod)]
+    #[allow(clippy::incompatible_msrv)]
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn dot_packed4_q8_0_q8_0_dp(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4] {
         const TILE: usize = 136;
@@ -2489,6 +2765,7 @@ mod neon {
     }
 
     #[cfg(tinyllm_neon_dotprod)]
+    #[allow(clippy::incompatible_msrv)]
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn dot_packed4_q4_0_q8_0_dp(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4] {
         const TILE: usize = 72;
@@ -2517,6 +2794,7 @@ mod neon {
 }
 
 #[inline]
+#[allow(clippy::incompatible_msrv)]
 fn have_neon_dotprod() -> bool {
     #[cfg(all(target_arch = "aarch64", tinyllm_neon_dotprod))]
     {
@@ -2542,9 +2820,42 @@ fn have_avx2() -> bool {
     }
 }
 
+#[inline]
+#[allow(clippy::incompatible_msrv)]
+fn have_avx512_vnni() -> bool {
+    #[cfg(all(target_arch = "x86_64", tinyllm_avx512))]
+    {
+        have_avx2()
+            && std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vnni")
+    }
+    #[cfg(not(all(target_arch = "x86_64", tinyllm_avx512)))]
+    {
+        false
+    }
+}
+
+#[inline]
+#[allow(clippy::incompatible_msrv)]
+fn have_avx_vnni() -> bool {
+    #[cfg(all(target_arch = "x86_64", tinyllm_avx512))]
+    {
+        have_avx2() && std::is_x86_feature_detected!("avxvnni")
+    }
+    #[cfg(not(all(target_arch = "x86_64", tinyllm_avx512)))]
+    {
+        false
+    }
+}
+
 /// Name of the kernel set selected at runtime (for logs and benchmarks).
 pub fn kernel_name() -> &'static str {
-    if have_avx2() {
+    if have_avx512_vnni() {
+        "avx512vnni"
+    } else if have_avx_vnni() {
+        "avxvnni"
+    } else if have_avx2() {
         "avx2"
     } else if cfg!(target_arch = "aarch64") {
         if have_neon_dotprod() {
@@ -2580,6 +2891,10 @@ pub fn dot_q8_0_q8_0(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
 /// `Q4_0 x Q8_0` dot product over `nblocks` blocks, using the best available kernel.
 #[inline]
 pub fn dot_q4_0_q8_0(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+    #[cfg(all(target_arch = "x86_64", tinyllm_avx512))]
+    if have_avx_vnni() {
+        return unsafe { avxvnni::dot_q4_0_q8_0(w, x, nblocks) };
+    }
     #[cfg(target_arch = "x86_64")]
     if have_avx2() {
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
@@ -2600,6 +2915,10 @@ pub fn dot_q4_0_q8_0(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
 /// Dot products of four consecutive `Q8_0` weight rows (stride `row_bytes`) with one activation.
 #[inline]
 pub fn dot4_q8_0_q8_0(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [f32; 4] {
+    #[cfg(all(target_arch = "x86_64", tinyllm_avx512))]
+    if have_avx512_vnni() {
+        return unsafe { avx512::dot4_q8_0_q8_0(w, row_bytes, x, nblocks) };
+    }
     #[cfg(target_arch = "x86_64")]
     if have_avx2() {
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
@@ -2620,6 +2939,15 @@ pub fn dot4_q8_0_q8_0(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [
 /// Dot products of four consecutive `Q4_0` weight rows (stride `row_bytes`) with one activation.
 #[inline]
 pub fn dot4_q4_0_q8_0(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [f32; 4] {
+    #[cfg(all(target_arch = "x86_64", tinyllm_avx512))]
+    {
+        if have_avx512_vnni() {
+            return unsafe { avx512::dot4_q4_0_q8_0(w, row_bytes, x, nblocks) };
+        }
+        if have_avx_vnni() {
+            return unsafe { avxvnni::dot4_q4_0_q8_0(w, row_bytes, x, nblocks) };
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     if have_avx2() {
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
@@ -2934,6 +3262,10 @@ pub fn pack_weights_x4(ty: GgmlType, src: &[u8], rows: usize, cols: usize) -> Op
 
 #[inline]
 pub fn dot_packed4_q8_0_q8_0(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4] {
+    #[cfg(all(target_arch = "x86_64", tinyllm_avx512))]
+    if have_avx512_vnni() {
+        return unsafe { avx512::dot_packed4_q8_0_q8_0(w_tile, x, nblocks) };
+    }
     #[cfg(target_arch = "x86_64")]
     if have_avx2() {
         return unsafe { avx2::dot_packed4_q8_0_q8_0(w_tile, x, nblocks) };
@@ -2978,6 +3310,15 @@ pub fn dot_packed4x4_q8_0_q8_0(w_tile: &[u8], xs: [&[u8]; 4], nblocks: usize) ->
 
 #[inline]
 pub fn dot_packed4_q4_0_q8_0(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4] {
+    #[cfg(all(target_arch = "x86_64", tinyllm_avx512))]
+    {
+        if have_avx512_vnni() {
+            return unsafe { avx512::dot_packed4_q4_0_q8_0(w_tile, x, nblocks) };
+        }
+        if have_avx_vnni() {
+            return unsafe { avxvnni::dot_packed4_q4_0_q8_0(w_tile, x, nblocks) };
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     if have_avx2() {
         return unsafe { avx2::dot_packed4_q4_0_q8_0(w_tile, x, nblocks) };
@@ -3617,6 +3958,54 @@ mod tests {
                     let d4 = neon::dot_q4_0_q8_0_dp(&w4, &x8, nb);
                     assert!((d8 - s8).abs() <= 1e-4 * s8.abs().max(1.0));
                     assert!((d4 - s4).abs() <= 1e-4 * s4.abs().max(1.0));
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", tinyllm_avx512))]
+    #[test]
+    fn avxvnni_and_avx512_match_scalar() {
+        let mut r = Lcg(77777);
+        for nb in [1usize, 4] {
+            let rows = 4usize;
+            let w8 = rand_q8_blocks(&mut r, rows * nb);
+            let w4 = rand_q4_blocks(&mut r, rows * nb);
+            let x8 = rand_q8_blocks(&mut r, nb);
+            let rb8 = nb * Q8_0_BYTES;
+            let rb4 = nb * Q4_0_BYTES;
+            let p8 = pack_weights_x4(GgmlType::Q8_0, &w8, rows, nb * QK).unwrap();
+            let p4 = pack_weights_x4(GgmlType::Q4_0, &w4, rows, nb * QK).unwrap();
+
+            let s4_0 = dot_q4_0_q8_0_scalar(&w4, &x8, nb);
+            let ref8: [f32; 4] = std::array::from_fn(|row| dot_q8_0_q8_0_scalar(&w8[row * rb8..], &x8, nb));
+            let ref4: [f32; 4] = std::array::from_fn(|row| dot_q4_0_q8_0_scalar(&w4[row * rb4..], &x8, nb));
+
+            if have_avx_vnni() {
+                unsafe {
+                    assert!(
+                        (avxvnni::dot_q4_0_q8_0(&w4, &x8, nb) - s4_0).abs() <= 1e-4 * s4_0.abs().max(1.0)
+                    );
+                    let v4 = avxvnni::dot4_q4_0_q8_0(&w4, rb4, &x8, nb);
+                    let pv4 = avxvnni::dot_packed4_q4_0_q8_0(&p4, &x8, nb);
+                    for row in 0..4 {
+                        assert!((v4[row] - ref4[row]).abs() <= 1e-4 * ref4[row].abs().max(1.0));
+                        assert!((pv4[row] - ref4[row]).abs() <= 1e-4 * ref4[row].abs().max(1.0));
+                    }
+                }
+            }
+            if have_avx512_vnni() {
+                unsafe {
+                    let v8 = avx512::dot4_q8_0_q8_0(&w8, rb8, &x8, nb);
+                    let v4 = avx512::dot4_q4_0_q8_0(&w4, rb4, &x8, nb);
+                    let pv8 = avx512::dot_packed4_q8_0_q8_0(&p8, &x8, nb);
+                    let pv4 = avx512::dot_packed4_q4_0_q8_0(&p4, &x8, nb);
+                    for row in 0..4 {
+                        assert!((v8[row] - ref8[row]).abs() <= 1e-4 * ref8[row].abs().max(1.0));
+                        assert!((v4[row] - ref4[row]).abs() <= 1e-4 * ref4[row].abs().max(1.0));
+                        assert!((pv8[row] - ref8[row]).abs() <= 1e-4 * ref8[row].abs().max(1.0));
+                        assert!((pv4[row] - ref4[row]).abs() <= 1e-4 * ref4[row].abs().max(1.0));
+                    }
                 }
             }
         }
