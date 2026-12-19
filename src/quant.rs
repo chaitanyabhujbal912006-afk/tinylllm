@@ -2006,6 +2006,528 @@ mod avx2 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{rd_f16, Q4_0_BYTES, Q8_0_BYTES};
+    use std::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn dot_s8x32_base(w0: int8x16_t, w1: int8x16_t, x0: int8x16_t, x1: int8x16_t) -> i32 {
+        let p0 = vmull_s8(vget_low_s8(w0), vget_low_s8(x0));
+        let p1 = vmull_s8(vget_high_s8(w0), vget_high_s8(x0));
+        let p2 = vmull_s8(vget_low_s8(w1), vget_low_s8(x1));
+        let p3 = vmull_s8(vget_high_s8(w1), vget_high_s8(x1));
+        let s01 = vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1));
+        let s23 = vaddq_s32(vpaddlq_s16(p2), vpaddlq_s16(p3));
+        vaddvq_s32(vaddq_s32(s01, s23))
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn unpack_q4_block(wp: *const u8) -> (int8x16_t, int8x16_t) {
+        let mask = vdupq_n_u8(0x0f);
+        let eight = vdupq_n_s8(8);
+        let raw = vld1q_u8(wp.add(2));
+        let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask)), eight);
+        let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), eight);
+        (lo, hi)
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot_q8_0_q8_0(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+        assert!(w.len() >= nblocks * Q8_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
+        let mut sumf = 0.0f32;
+        for b in 0..nblocks {
+            let wp = w.as_ptr().add(b * Q8_0_BYTES);
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let d = rd_f16(std::slice::from_raw_parts(wp, 2)) * rd_f16(std::slice::from_raw_parts(xp, 2));
+            let w0 = vld1q_s8(wp.add(2) as *const i8);
+            let w1 = vld1q_s8(wp.add(18) as *const i8);
+            let x0 = vld1q_s8(xp.add(2) as *const i8);
+            let x1 = vld1q_s8(xp.add(18) as *const i8);
+            sumf += d * dot_s8x32_base(w0, w1, x0, x1) as f32;
+        }
+        sumf
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot4_q8_0_q8_0(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [f32; 4] {
+        assert!(w.len() >= 3 * row_bytes + nblocks * Q8_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nblocks {
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = rd_f16(std::slice::from_raw_parts(xp, 2));
+            let x0 = vld1q_s8(xp.add(2) as *const i8);
+            let x1 = vld1q_s8(xp.add(18) as *const i8);
+            for (r, a) in acc.iter_mut().enumerate() {
+                let wp = w.as_ptr().add(r * row_bytes + b * Q8_0_BYTES);
+                let d = rd_f16(std::slice::from_raw_parts(wp, 2)) * dx;
+                let w0 = vld1q_s8(wp.add(2) as *const i8);
+                let w1 = vld1q_s8(wp.add(18) as *const i8);
+                *a += d * dot_s8x32_base(w0, w1, x0, x1) as f32;
+            }
+        }
+        acc
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot2x4_q8_0_q8_0(
+        w: &[u8],
+        row_bytes: usize,
+        xs: [&[u8]; 4],
+        nblocks: usize,
+    ) -> [[f32; 4]; 2] {
+        assert!(w.len() >= row_bytes + nblocks * Q8_0_BYTES);
+        for x in xs {
+            assert!(x.len() >= nblocks * Q8_0_BYTES);
+        }
+        let mut acc = [[0.0f32; 4]; 2];
+        for b in 0..nblocks {
+            let off = b * Q8_0_BYTES;
+            for r in 0..2 {
+                let wp = w.as_ptr().add(r * row_bytes + off);
+                let dw = rd_f16(std::slice::from_raw_parts(wp, 2));
+                let w0 = vld1q_s8(wp.add(2) as *const i8);
+                let w1 = vld1q_s8(wp.add(18) as *const i8);
+                for t in 0..4 {
+                    let xp = xs[t].as_ptr().add(off);
+                    let dx = rd_f16(std::slice::from_raw_parts(xp, 2));
+                    let x0 = vld1q_s8(xp.add(2) as *const i8);
+                    let x1 = vld1q_s8(xp.add(18) as *const i8);
+                    acc[r][t] += dw * dx * dot_s8x32_base(w0, w1, x0, x1) as f32;
+                }
+            }
+        }
+        acc
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot_q4_0_q8_0(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+        assert!(w.len() >= nblocks * Q4_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
+        let mut sumf = 0.0f32;
+        for b in 0..nblocks {
+            let wp = w.as_ptr().add(b * Q4_0_BYTES);
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let d = rd_f16(std::slice::from_raw_parts(wp, 2)) * rd_f16(std::slice::from_raw_parts(xp, 2));
+            let (w0, w1) = unpack_q4_block(wp);
+            let x0 = vld1q_s8(xp.add(2) as *const i8);
+            let x1 = vld1q_s8(xp.add(18) as *const i8);
+            sumf += d * dot_s8x32_base(w0, w1, x0, x1) as f32;
+        }
+        sumf
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot4_q4_0_q8_0(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [f32; 4] {
+        assert!(w.len() >= 3 * row_bytes + nblocks * Q4_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nblocks {
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = rd_f16(std::slice::from_raw_parts(xp, 2));
+            let x0 = vld1q_s8(xp.add(2) as *const i8);
+            let x1 = vld1q_s8(xp.add(18) as *const i8);
+            for (r, a) in acc.iter_mut().enumerate() {
+                let wp = w.as_ptr().add(r * row_bytes + b * Q4_0_BYTES);
+                let d = rd_f16(std::slice::from_raw_parts(wp, 2)) * dx;
+                let (w0, w1) = unpack_q4_block(wp);
+                *a += d * dot_s8x32_base(w0, w1, x0, x1) as f32;
+            }
+        }
+        acc
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot2x4_q4_0_q8_0(
+        w: &[u8],
+        row_bytes: usize,
+        xs: [&[u8]; 4],
+        nblocks: usize,
+    ) -> [[f32; 4]; 2] {
+        assert!(w.len() >= row_bytes + nblocks * Q4_0_BYTES);
+        for x in xs {
+            assert!(x.len() >= nblocks * Q8_0_BYTES);
+        }
+        let mut acc = [[0.0f32; 4]; 2];
+        for b in 0..nblocks {
+            for r in 0..2 {
+                let wp = w.as_ptr().add(r * row_bytes + b * Q4_0_BYTES);
+                let dw = rd_f16(std::slice::from_raw_parts(wp, 2));
+                let (w0, w1) = unpack_q4_block(wp);
+                for t in 0..4 {
+                    let xp = xs[t].as_ptr().add(b * Q8_0_BYTES);
+                    let dx = rd_f16(std::slice::from_raw_parts(xp, 2));
+                    let x0 = vld1q_s8(xp.add(2) as *const i8);
+                    let x1 = vld1q_s8(xp.add(18) as *const i8);
+                    acc[r][t] += dw * dx * dot_s8x32_base(w0, w1, x0, x1) as f32;
+                }
+            }
+        }
+        acc
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot_packed4_q8_0_q8_0(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4] {
+        const TILE: usize = 136;
+        assert!(w_tile.len() >= nblocks * TILE && x.len() >= nblocks * Q8_0_BYTES);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nblocks {
+            let wp = w_tile.as_ptr().add(b * TILE);
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = rd_f16(std::slice::from_raw_parts(xp, 2));
+            let x0 = vld1q_s8(xp.add(2) as *const i8);
+            let x1 = vld1q_s8(xp.add(18) as *const i8);
+            let qs = wp.add(8);
+            for (r, a) in acc.iter_mut().enumerate() {
+                let d = rd_f16(std::slice::from_raw_parts(wp.add(r * 2), 2)) * dx;
+                let w0 = vld1q_s8(qs.add(r * 32) as *const i8);
+                let w1 = vld1q_s8(qs.add(r * 32 + 16) as *const i8);
+                *a += d * dot_s8x32_base(w0, w1, x0, x1) as f32;
+            }
+        }
+        acc
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot_packed4_q4_0_q8_0(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4] {
+        const TILE: usize = 72;
+        assert!(w_tile.len() >= nblocks * TILE && x.len() >= nblocks * Q8_0_BYTES);
+        let mask = vdupq_n_u8(0x0f);
+        let eight = vdupq_n_s8(8);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nblocks {
+            let wp = w_tile.as_ptr().add(b * TILE);
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = rd_f16(std::slice::from_raw_parts(xp, 2));
+            let x0 = vld1q_s8(xp.add(2) as *const i8);
+            let x1 = vld1q_s8(xp.add(18) as *const i8);
+            let qs = wp.add(8);
+            for (r, a) in acc.iter_mut().enumerate() {
+                let d = rd_f16(std::slice::from_raw_parts(wp.add(r * 2), 2)) * dx;
+                let raw = vld1q_u8(qs.add(r * 16));
+                let w0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask)), eight);
+                let w1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), eight);
+                *a += d * dot_s8x32_base(w0, w1, x0, x1) as f32;
+            }
+        }
+        acc
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot_f32_bytes(w: &[u8], x: &[f32]) -> f32 {
+        assert!(w.len() >= x.len() * 4);
+        let n = x.len();
+        let mut acc = vdupq_n_f32(0.0);
+        let mut i = 0;
+        let wp = w.as_ptr();
+        let xp = x.as_ptr();
+        while i + 4 <= n {
+            let wv = vreinterpretq_f32_u8(vld1q_u8(wp.add(i * 4)));
+            let xv = vld1q_f32(xp.add(i));
+            acc = vfmaq_f32(acc, wv, xv);
+            i += 4;
+        }
+        let mut sum = vaddvq_f32(acc);
+        while i < n {
+            sum += super::rd_f32(&w[i * 4..i * 4 + 4]) * x[i];
+            i += 1;
+        }
+        sum
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot4_f32_bytes(w: &[u8], row_bytes: usize, x: &[f32]) -> [f32; 4] {
+        assert!(w.len() >= 3 * row_bytes + x.len() * 4);
+        let n = x.len();
+        let mut acc = [vdupq_n_f32(0.0); 4];
+        let mut i = 0;
+        let xp = x.as_ptr();
+        while i + 4 <= n {
+            let xv = vld1q_f32(xp.add(i));
+            for (r, a) in acc.iter_mut().enumerate() {
+                let wv = vreinterpretq_f32_u8(vld1q_u8(w.as_ptr().add(r * row_bytes + i * 4)));
+                *a = vfmaq_f32(*a, wv, xv);
+            }
+            i += 4;
+        }
+        let mut out = [vaddvq_f32(acc[0]), vaddvq_f32(acc[1]), vaddvq_f32(acc[2]), vaddvq_f32(acc[3])];
+        while i < n {
+            let xv = x[i];
+            for (r, o) in out.iter_mut().enumerate() {
+                let off = r * row_bytes + i * 4;
+                *o += super::rd_f32(&w[off..off + 4]) * xv;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot_f16_f32(w: &[u8], x: &[f32]) -> f32 {
+        assert!(w.len() >= x.len() * 2);
+        let n = x.len();
+        let mut acc = vdupq_n_f32(0.0);
+        let mut i = 0;
+        let xp = x.as_ptr();
+        while i + 4 <= n {
+            let wf = [
+                super::f16_to_f32((w.as_ptr().add(i * 2) as *const u16).read_unaligned()),
+                super::f16_to_f32((w.as_ptr().add((i + 1) * 2) as *const u16).read_unaligned()),
+                super::f16_to_f32((w.as_ptr().add((i + 2) * 2) as *const u16).read_unaligned()),
+                super::f16_to_f32((w.as_ptr().add((i + 3) * 2) as *const u16).read_unaligned()),
+            ];
+            let wv = vld1q_f32(wf.as_ptr());
+            let xv = vld1q_f32(xp.add(i));
+            acc = vfmaq_f32(acc, wv, xv);
+            i += 4;
+        }
+        let mut sum = vaddvq_f32(acc);
+        while i < n {
+            sum += rd_f16(&w[i * 2..i * 2 + 2]) * x[i];
+            i += 1;
+        }
+        sum
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot4_f16_f32(w: &[u8], row_bytes: usize, x: &[f32]) -> [f32; 4] {
+        assert!(w.len() >= 3 * row_bytes + x.len() * 2);
+        let n = x.len();
+        let mut acc = [vdupq_n_f32(0.0); 4];
+        let mut i = 0;
+        let xp = x.as_ptr();
+        while i + 4 <= n {
+            let xv = vld1q_f32(xp.add(i));
+            for (r, a) in acc.iter_mut().enumerate() {
+                let p = w.as_ptr().add(r * row_bytes + i * 2);
+                let wf = [
+                    super::f16_to_f32((p as *const u16).read_unaligned()),
+                    super::f16_to_f32((p.add(2) as *const u16).read_unaligned()),
+                    super::f16_to_f32((p.add(4) as *const u16).read_unaligned()),
+                    super::f16_to_f32((p.add(6) as *const u16).read_unaligned()),
+                ];
+                *a = vfmaq_f32(*a, vld1q_f32(wf.as_ptr()), xv);
+            }
+            i += 4;
+        }
+        let mut out = [vaddvq_f32(acc[0]), vaddvq_f32(acc[1]), vaddvq_f32(acc[2]), vaddvq_f32(acc[3])];
+        while i < n {
+            let xv = x[i];
+            for (r, o) in out.iter_mut().enumerate() {
+                let off = r * row_bytes + i * 2;
+                *o += rd_f16(&w[off..off + 2]) * xv;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[cfg(tinyllm_neon_dotprod)]
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_q8_0_q8_0_dp(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+        assert!(w.len() >= nblocks * Q8_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
+        let mut sumf = 0.0f32;
+        for b in 0..nblocks {
+            let wp = w.as_ptr().add(b * Q8_0_BYTES);
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let d = rd_f16(std::slice::from_raw_parts(wp, 2)) * rd_f16(std::slice::from_raw_parts(xp, 2));
+            let w0 = vld1q_s8(wp.add(2) as *const i8);
+            let w1 = vld1q_s8(wp.add(18) as *const i8);
+            let x0 = vld1q_s8(xp.add(2) as *const i8);
+            let x1 = vld1q_s8(xp.add(18) as *const i8);
+            let p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, x0), w1, x1);
+            sumf += d * vaddvq_s32(p) as f32;
+        }
+        sumf
+    }
+
+    #[cfg(tinyllm_neon_dotprod)]
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot4_q8_0_q8_0_dp(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [f32; 4] {
+        assert!(w.len() >= 3 * row_bytes + nblocks * Q8_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nblocks {
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = rd_f16(std::slice::from_raw_parts(xp, 2));
+            let x0 = vld1q_s8(xp.add(2) as *const i8);
+            let x1 = vld1q_s8(xp.add(18) as *const i8);
+            for (r, a) in acc.iter_mut().enumerate() {
+                let wp = w.as_ptr().add(r * row_bytes + b * Q8_0_BYTES);
+                let d = rd_f16(std::slice::from_raw_parts(wp, 2)) * dx;
+                let w0 = vld1q_s8(wp.add(2) as *const i8);
+                let w1 = vld1q_s8(wp.add(18) as *const i8);
+                let p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, x0), w1, x1);
+                *a += d * vaddvq_s32(p) as f32;
+            }
+        }
+        acc
+    }
+
+    #[cfg(tinyllm_neon_dotprod)]
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot2x4_q8_0_q8_0_dp(
+        w: &[u8],
+        row_bytes: usize,
+        xs: [&[u8]; 4],
+        nblocks: usize,
+    ) -> [[f32; 4]; 2] {
+        assert!(w.len() >= row_bytes + nblocks * Q8_0_BYTES);
+        for x in xs {
+            assert!(x.len() >= nblocks * Q8_0_BYTES);
+        }
+        let mut acc = [[0.0f32; 4]; 2];
+        for b in 0..nblocks {
+            let off = b * Q8_0_BYTES;
+            for r in 0..2 {
+                let wp = w.as_ptr().add(r * row_bytes + off);
+                let dw = rd_f16(std::slice::from_raw_parts(wp, 2));
+                let w0 = vld1q_s8(wp.add(2) as *const i8);
+                let w1 = vld1q_s8(wp.add(18) as *const i8);
+                for t in 0..4 {
+                    let xp = xs[t].as_ptr().add(off);
+                    let dx = rd_f16(std::slice::from_raw_parts(xp, 2));
+                    let x0 = vld1q_s8(xp.add(2) as *const i8);
+                    let x1 = vld1q_s8(xp.add(18) as *const i8);
+                    let p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, x0), w1, x1);
+                    acc[r][t] += dw * dx * vaddvq_s32(p) as f32;
+                }
+            }
+        }
+        acc
+    }
+
+    #[cfg(tinyllm_neon_dotprod)]
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_q4_0_q8_0_dp(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
+        assert!(w.len() >= nblocks * Q4_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
+        let mut sumf = 0.0f32;
+        for b in 0..nblocks {
+            let wp = w.as_ptr().add(b * Q4_0_BYTES);
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let d = rd_f16(std::slice::from_raw_parts(wp, 2)) * rd_f16(std::slice::from_raw_parts(xp, 2));
+            let (w0, w1) = unpack_q4_block(wp);
+            let x0 = vld1q_s8(xp.add(2) as *const i8);
+            let x1 = vld1q_s8(xp.add(18) as *const i8);
+            let p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, x0), w1, x1);
+            sumf += d * vaddvq_s32(p) as f32;
+        }
+        sumf
+    }
+
+    #[cfg(tinyllm_neon_dotprod)]
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot4_q4_0_q8_0_dp(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [f32; 4] {
+        assert!(w.len() >= 3 * row_bytes + nblocks * Q4_0_BYTES && x.len() >= nblocks * Q8_0_BYTES);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nblocks {
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = rd_f16(std::slice::from_raw_parts(xp, 2));
+            let x0 = vld1q_s8(xp.add(2) as *const i8);
+            let x1 = vld1q_s8(xp.add(18) as *const i8);
+            for (r, a) in acc.iter_mut().enumerate() {
+                let wp = w.as_ptr().add(r * row_bytes + b * Q4_0_BYTES);
+                let d = rd_f16(std::slice::from_raw_parts(wp, 2)) * dx;
+                let (w0, w1) = unpack_q4_block(wp);
+                let p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, x0), w1, x1);
+                *a += d * vaddvq_s32(p) as f32;
+            }
+        }
+        acc
+    }
+
+    #[cfg(tinyllm_neon_dotprod)]
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot2x4_q4_0_q8_0_dp(
+        w: &[u8],
+        row_bytes: usize,
+        xs: [&[u8]; 4],
+        nblocks: usize,
+    ) -> [[f32; 4]; 2] {
+        assert!(w.len() >= row_bytes + nblocks * Q4_0_BYTES);
+        for x in xs {
+            assert!(x.len() >= nblocks * Q8_0_BYTES);
+        }
+        let mut acc = [[0.0f32; 4]; 2];
+        for b in 0..nblocks {
+            for r in 0..2 {
+                let wp = w.as_ptr().add(r * row_bytes + b * Q4_0_BYTES);
+                let dw = rd_f16(std::slice::from_raw_parts(wp, 2));
+                let (w0, w1) = unpack_q4_block(wp);
+                for t in 0..4 {
+                    let xp = xs[t].as_ptr().add(b * Q8_0_BYTES);
+                    let dx = rd_f16(std::slice::from_raw_parts(xp, 2));
+                    let x0 = vld1q_s8(xp.add(2) as *const i8);
+                    let x1 = vld1q_s8(xp.add(18) as *const i8);
+                    let p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, x0), w1, x1);
+                    acc[r][t] += dw * dx * vaddvq_s32(p) as f32;
+                }
+            }
+        }
+        acc
+    }
+
+    #[cfg(tinyllm_neon_dotprod)]
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_packed4_q8_0_q8_0_dp(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4] {
+        const TILE: usize = 136;
+        assert!(w_tile.len() >= nblocks * TILE && x.len() >= nblocks * Q8_0_BYTES);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nblocks {
+            let wp = w_tile.as_ptr().add(b * TILE);
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = rd_f16(std::slice::from_raw_parts(xp, 2));
+            let x0 = vld1q_s8(xp.add(2) as *const i8);
+            let x1 = vld1q_s8(xp.add(18) as *const i8);
+            let qs = wp.add(8);
+            for (r, a) in acc.iter_mut().enumerate() {
+                let d = rd_f16(std::slice::from_raw_parts(wp.add(r * 2), 2)) * dx;
+                let w0 = vld1q_s8(qs.add(r * 32) as *const i8);
+                let w1 = vld1q_s8(qs.add(r * 32 + 16) as *const i8);
+                let p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, x0), w1, x1);
+                *a += d * vaddvq_s32(p) as f32;
+            }
+        }
+        acc
+    }
+
+    #[cfg(tinyllm_neon_dotprod)]
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_packed4_q4_0_q8_0_dp(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4] {
+        const TILE: usize = 72;
+        assert!(w_tile.len() >= nblocks * TILE && x.len() >= nblocks * Q8_0_BYTES);
+        let mask = vdupq_n_u8(0x0f);
+        let eight = vdupq_n_s8(8);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nblocks {
+            let wp = w_tile.as_ptr().add(b * TILE);
+            let xp = x.as_ptr().add(b * Q8_0_BYTES);
+            let dx = rd_f16(std::slice::from_raw_parts(xp, 2));
+            let x0 = vld1q_s8(xp.add(2) as *const i8);
+            let x1 = vld1q_s8(xp.add(18) as *const i8);
+            let qs = wp.add(8);
+            for (r, a) in acc.iter_mut().enumerate() {
+                let d = rd_f16(std::slice::from_raw_parts(wp.add(r * 2), 2)) * dx;
+                let raw = vld1q_u8(qs.add(r * 16));
+                let w0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask)), eight);
+                let w1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), eight);
+                let p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, x0), w1, x1);
+                *a += d * vaddvq_s32(p) as f32;
+            }
+        }
+        acc
+    }
+}
+
+#[inline]
+fn have_neon_dotprod() -> bool {
+    #[cfg(all(target_arch = "aarch64", tinyllm_neon_dotprod))]
+    {
+        std::arch::is_aarch64_feature_detected!("dotprod")
+    }
+    #[cfg(not(all(target_arch = "aarch64", tinyllm_neon_dotprod)))]
+    {
+        false
+    }
+}
+
 #[inline]
 fn have_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -2024,6 +2546,12 @@ fn have_avx2() -> bool {
 pub fn kernel_name() -> &'static str {
     if have_avx2() {
         "avx2"
+    } else if cfg!(target_arch = "aarch64") {
+        if have_neon_dotprod() {
+            "neon+dotprod"
+        } else {
+            "neon"
+        }
     } else {
         "scalar"
     }
@@ -2037,6 +2565,15 @@ pub fn dot_q8_0_q8_0(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
         return unsafe { avx2::dot_q8_0_q8_0(w, x, nblocks) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(tinyllm_neon_dotprod)]
+        if have_neon_dotprod() {
+            return unsafe { neon::dot_q8_0_q8_0_dp(w, x, nblocks) };
+        }
+        return unsafe { neon::dot_q8_0_q8_0(w, x, nblocks) };
+    }
+    #[allow(unreachable_code)]
     dot_q8_0_q8_0_scalar(w, x, nblocks)
 }
 
@@ -2048,6 +2585,15 @@ pub fn dot_q4_0_q8_0(w: &[u8], x: &[u8], nblocks: usize) -> f32 {
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
         return unsafe { avx2::dot_q4_0_q8_0(w, x, nblocks) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(tinyllm_neon_dotprod)]
+        if have_neon_dotprod() {
+            return unsafe { neon::dot_q4_0_q8_0_dp(w, x, nblocks) };
+        }
+        return unsafe { neon::dot_q4_0_q8_0(w, x, nblocks) };
+    }
+    #[allow(unreachable_code)]
     dot_q4_0_q8_0_scalar(w, x, nblocks)
 }
 
@@ -2059,6 +2605,15 @@ pub fn dot4_q8_0_q8_0(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
         return unsafe { avx2::dot4_q8_0_q8_0(w, row_bytes, x, nblocks) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(tinyllm_neon_dotprod)]
+        if have_neon_dotprod() {
+            return unsafe { neon::dot4_q8_0_q8_0_dp(w, row_bytes, x, nblocks) };
+        }
+        return unsafe { neon::dot4_q8_0_q8_0(w, row_bytes, x, nblocks) };
+    }
+    #[allow(unreachable_code)]
     std::array::from_fn(|r| dot_q8_0_q8_0_scalar(&w[r * row_bytes..], x, nblocks))
 }
 
@@ -2070,6 +2625,15 @@ pub fn dot4_q4_0_q8_0(w: &[u8], row_bytes: usize, x: &[u8], nblocks: usize) -> [
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
         return unsafe { avx2::dot4_q4_0_q8_0(w, row_bytes, x, nblocks) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(tinyllm_neon_dotprod)]
+        if have_neon_dotprod() {
+            return unsafe { neon::dot4_q4_0_q8_0_dp(w, row_bytes, x, nblocks) };
+        }
+        return unsafe { neon::dot4_q4_0_q8_0(w, row_bytes, x, nblocks) };
+    }
+    #[allow(unreachable_code)]
     std::array::from_fn(|r| dot_q4_0_q8_0_scalar(&w[r * row_bytes..], x, nblocks))
 }
 
@@ -2081,6 +2645,15 @@ pub fn dot2x4_q8_0_q8_0(w: &[u8], row_bytes: usize, xs: [&[u8]; 4], nblocks: usi
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
         return unsafe { avx2::dot2x4_q8_0_q8_0(w, row_bytes, xs, nblocks) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(tinyllm_neon_dotprod)]
+        if have_neon_dotprod() {
+            return unsafe { neon::dot2x4_q8_0_q8_0_dp(w, row_bytes, xs, nblocks) };
+        }
+        return unsafe { neon::dot2x4_q8_0_q8_0(w, row_bytes, xs, nblocks) };
+    }
+    #[allow(unreachable_code)]
     std::array::from_fn(|r| {
         std::array::from_fn(|t| dot_q8_0_q8_0_scalar(&w[r * row_bytes..], xs[t], nblocks))
     })
@@ -2094,6 +2667,15 @@ pub fn dot2x4_q4_0_q8_0(w: &[u8], row_bytes: usize, xs: [&[u8]; 4], nblocks: usi
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
         return unsafe { avx2::dot2x4_q4_0_q8_0(w, row_bytes, xs, nblocks) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(tinyllm_neon_dotprod)]
+        if have_neon_dotprod() {
+            return unsafe { neon::dot2x4_q4_0_q8_0_dp(w, row_bytes, xs, nblocks) };
+        }
+        return unsafe { neon::dot2x4_q4_0_q8_0(w, row_bytes, xs, nblocks) };
+    }
+    #[allow(unreachable_code)]
     std::array::from_fn(|r| {
         std::array::from_fn(|t| dot_q4_0_q8_0_scalar(&w[r * row_bytes..], xs[t], nblocks))
     })
@@ -2221,6 +2803,11 @@ pub fn dot_f16_f32(w: &[u8], x: &[f32]) -> f32 {
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
         return unsafe { avx2::dot_f16_f32(w, x) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { neon::dot_f16_f32(w, x) };
+    }
+    #[allow(unreachable_code)]
     dot_f16_f32_scalar(w, x)
 }
 
@@ -2241,6 +2828,11 @@ pub fn dot4_f16_f32(w: &[u8], row_bytes: usize, x: &[f32]) -> [f32; 4] {
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
         return unsafe { avx2::dot4_f16_f32(w, row_bytes, x) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { neon::dot4_f16_f32(w, row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     std::array::from_fn(|r| dot_f16_f32_scalar(&w[r * row_bytes..], x))
 }
 
@@ -2252,6 +2844,11 @@ pub fn dot_f32_bytes(w: &[u8], x: &[f32]) -> f32 {
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
         return unsafe { avx2::dot_f32_bytes(w, x) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { neon::dot_f32_bytes(w, x) };
+    }
+    #[allow(unreachable_code)]
     dot_f32_bytes_scalar(w, x)
 }
 
@@ -2272,6 +2869,11 @@ pub fn dot4_f32_bytes(w: &[u8], row_bytes: usize, x: &[f32]) -> [f32; 4] {
         // SAFETY: feature presence checked just above; slice lengths asserted inside.
         return unsafe { avx2::dot4_f32_bytes(w, row_bytes, x) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { neon::dot4_f32_bytes(w, row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     std::array::from_fn(|r| dot_f32_bytes_scalar(&w[r * row_bytes..], x))
 }
 
@@ -2336,21 +2938,32 @@ pub fn dot_packed4_q8_0_q8_0(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4
     if have_avx2() {
         return unsafe { avx2::dot_packed4_q8_0_q8_0(w_tile, x, nblocks) };
     }
-    let mut out = [0.0f32; 4];
-    for b in 0..nblocks {
-        let wp = &w_tile[b * 136..(b + 1) * 136];
-        let xp = &x[b * Q8_0_BYTES..(b + 1) * Q8_0_BYTES];
-        let dx = rd_f16(&xp[0..2]);
-        for r in 0..4 {
-            let d = rd_f16(&wp[r * 2..r * 2 + 2]) * dx;
-            let mut isum = 0i32;
-            for j in 0..32 {
-                isum += (wp[8 + r * 32 + j] as i8 as i32) * (xp[2 + j] as i8 as i32);
-            }
-            out[r] += d * isum as f32;
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(tinyllm_neon_dotprod)]
+        if have_neon_dotprod() {
+            return unsafe { neon::dot_packed4_q8_0_q8_0_dp(w_tile, x, nblocks) };
         }
+        return unsafe { neon::dot_packed4_q8_0_q8_0(w_tile, x, nblocks) };
     }
-    out
+    #[allow(unreachable_code)]
+    {
+        let mut out = [0.0f32; 4];
+        for b in 0..nblocks {
+            let wp = &w_tile[b * 136..(b + 1) * 136];
+            let xp = &x[b * Q8_0_BYTES..(b + 1) * Q8_0_BYTES];
+            let dx = rd_f16(&xp[0..2]);
+            for r in 0..4 {
+                let d = rd_f16(&wp[r * 2..r * 2 + 2]) * dx;
+                let mut isum = 0i32;
+                for j in 0..32 {
+                    isum += (wp[8 + r * 32 + j] as i8 as i32) * (xp[2 + j] as i8 as i32);
+                }
+                out[r] += d * isum as f32;
+            }
+        }
+        out
+    }
 }
 
 #[inline]
@@ -2369,23 +2982,34 @@ pub fn dot_packed4_q4_0_q8_0(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4
     if have_avx2() {
         return unsafe { avx2::dot_packed4_q4_0_q8_0(w_tile, x, nblocks) };
     }
-    let mut out = [0.0f32; 4];
-    for b in 0..nblocks {
-        let wp = &w_tile[b * 72..(b + 1) * 72];
-        let xp = &x[b * Q8_0_BYTES..(b + 1) * Q8_0_BYTES];
-        let dx = rd_f16(&xp[0..2]);
-        for r in 0..4 {
-            let d = rd_f16(&wp[r * 2..r * 2 + 2]) * dx;
-            let mut isum = 0i32;
-            for j in 0..16 {
-                let q = wp[8 + r * 16 + j];
-                isum += ((q & 0x0f) as i32 - 8) * (xp[2 + j] as i8 as i32);
-                isum += ((q >> 4) as i32 - 8) * (xp[18 + j] as i8 as i32);
-            }
-            out[r] += d * isum as f32;
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(tinyllm_neon_dotprod)]
+        if have_neon_dotprod() {
+            return unsafe { neon::dot_packed4_q4_0_q8_0_dp(w_tile, x, nblocks) };
         }
+        return unsafe { neon::dot_packed4_q4_0_q8_0(w_tile, x, nblocks) };
     }
-    out
+    #[allow(unreachable_code)]
+    {
+        let mut out = [0.0f32; 4];
+        for b in 0..nblocks {
+            let wp = &w_tile[b * 72..(b + 1) * 72];
+            let xp = &x[b * Q8_0_BYTES..(b + 1) * Q8_0_BYTES];
+            let dx = rd_f16(&xp[0..2]);
+            for r in 0..4 {
+                let d = rd_f16(&wp[r * 2..r * 2 + 2]) * dx;
+                let mut isum = 0i32;
+                for j in 0..16 {
+                    let q = wp[8 + r * 16 + j];
+                    isum += ((q & 0x0f) as i32 - 8) * (xp[2 + j] as i8 as i32);
+                    isum += ((q >> 4) as i32 - 8) * (xp[18 + j] as i8 as i32);
+                }
+                out[r] += d * isum as f32;
+            }
+        }
+        out
+    }
 }
 
 #[inline]
@@ -2953,6 +3577,46 @@ mod tests {
                         assert!((mat8[lr][tok] - mref8).abs() <= 1e-4 * mref8.abs().max(1.0));
                         assert!((mat4[lr][tok] - mref4).abs() <= 1e-4 * mref4.abs().max(1.0));
                     }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_kernels_match_scalar() {
+        let mut r = Lcg(98765);
+        for nb in [1usize, 4] {
+            let w8 = rand_q8_blocks(&mut r, 4 * nb);
+            let w4 = rand_q4_blocks(&mut r, 4 * nb);
+            let x8 = rand_q8_blocks(&mut r, nb);
+            let xf: Vec<f32> = (0..nb * QK + 3).map(|_| r.f()).collect();
+            let wf32: Vec<u8> = (0..4 * xf.len()).flat_map(|_| r.f().to_le_bytes()).collect();
+            let wf16: Vec<u8> = (0..4 * xf.len()).flat_map(|_| f32_to_f16(r.f()).to_le_bytes()).collect();
+
+            let s8 = dot_q8_0_q8_0_scalar(&w8, &x8, nb);
+            let s4 = dot_q4_0_q8_0_scalar(&w4, &x8, nb);
+            unsafe {
+                let n8 = neon::dot_q8_0_q8_0(&w8, &x8, nb);
+                let n4 = neon::dot_q4_0_q8_0(&w4, &x8, nb);
+                assert!((n8 - s8).abs() <= 1e-4 * s8.abs().max(1.0));
+                assert!((n4 - s4).abs() <= 1e-4 * s4.abs().max(1.0));
+
+                let nf32 = neon::dot_f32_bytes(&wf32[..xf.len() * 4], &xf);
+                let sf32 = dot_f32_bytes_scalar(&wf32[..xf.len() * 4], &xf);
+                assert!((nf32 - sf32).abs() <= 1e-4 * sf32.abs().max(1.0));
+
+                let nf16 = neon::dot_f16_f32(&wf16[..xf.len() * 2], &xf);
+                let sf16 = dot_f16_f32_scalar(&wf16[..xf.len() * 2], &xf);
+                assert!((nf16 - sf16).abs() <= 1e-4 * sf16.abs().max(1.0));
+            }
+            #[cfg(tinyllm_neon_dotprod)]
+            if have_neon_dotprod() {
+                unsafe {
+                    let d8 = neon::dot_q8_0_q8_0_dp(&w8, &x8, nb);
+                    let d4 = neon::dot_q4_0_q8_0_dp(&w4, &x8, nb);
+                    assert!((d8 - s8).abs() <= 1e-4 * s8.abs().max(1.0));
+                    assert!((d4 - s4).abs() <= 1e-4 * s4.abs().max(1.0));
                 }
             }
         }
