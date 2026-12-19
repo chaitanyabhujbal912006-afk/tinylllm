@@ -5,7 +5,9 @@
 
 use crate::error::{Error, Result};
 use crate::gguf::{GgmlType, GgufFile, TensorInfo};
-use crate::ops::{matmat, matvec, rmsnorm, rope_head, rope_inv_freq, silu, vec_dot_f32, Act, WeightView};
+use crate::ops::{
+    matmat, matvec, rmsnorm_into, rope_head, rope_inv_freq, swiglu_into, vec_dot_f32, Act, WeightView,
+};
 use crate::quant::{dequantize_row, dot_f16_f32, f16_to_f32, f32_to_f16, QK};
 use rayon::prelude::*;
 use std::path::Path;
@@ -319,7 +321,6 @@ fn load_vector(g: &GgufFile, name: &str, n: usize) -> Result<Vec<f32>> {
 struct Batch {
     cap: usize,
     x: Vec<f32>,
-    xb: Vec<f32>,
     q: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
@@ -392,7 +393,6 @@ pub struct Session<'m> {
     k_cache: KvBuf,
     v_cache: KvBuf,
     x: Vec<f32>,
-    xb: Vec<f32>,
     q: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
@@ -434,7 +434,6 @@ impl<'m> Session<'m> {
             k_cache: KvBuf::new(cache, kv_f16),
             v_cache: KvBuf::new(cache, kv_f16),
             x: vec![0.0; c.dim],
-            xb: vec![0.0; c.dim],
             q: vec![0.0; c.q_dim()],
             k: vec![0.0; c.kv_dim()],
             v: vec![0.0; c.kv_dim()],
@@ -505,7 +504,6 @@ impl<'m> Session<'m> {
             Box::new(Batch {
                 cap: PREFILL_BATCH,
                 x: vec![0.0; PREFILL_BATCH * dim],
-                xb: vec![0.0; PREFILL_BATCH * dim],
                 q: vec![0.0; PREFILL_BATCH * q_dim],
                 k: vec![0.0; PREFILL_BATCH * kv_dim],
                 v: vec![0.0; PREFILL_BATCH * kv_dim],
@@ -528,13 +526,7 @@ impl<'m> Session<'m> {
         for (li, l) in m.layers.iter().enumerate() {
             // ---- attention block
             for t in 0..n {
-                rmsnorm(
-                    &mut b.xb[t * dim..(t + 1) * dim],
-                    &b.x[t * dim..(t + 1) * dim],
-                    &l.attn_norm,
-                    c.rms_eps,
-                );
-                b.act_dim[t].set(&b.xb[t * dim..(t + 1) * dim]);
+                rmsnorm_into(&mut b.act_dim[t], &b.x[t * dim..(t + 1) * dim], &l.attn_norm, c.rms_eps);
             }
             matmat(&mut b.q[..n * q_dim], &m.view(&l.wq), &b.act_dim[..n], &mut b.mm_scratch);
             matmat(&mut b.k[..n * kv_dim], &m.view(&l.wk), &b.act_dim[..n], &mut b.mm_scratch);
@@ -577,9 +569,13 @@ impl<'m> Session<'m> {
             b.attn_out[..n * q_dim].par_chunks_mut(head_dim).enumerate().for_each(|(i, out_h)| {
                 let (t, h) = (i / n_heads, i % n_heads);
                 let pos = pos0 + t;
-                let mut att = vec![0f32; pos + 1];
                 let q = &qb[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
-                attend_head(q, kc, vc, kv_dim, (h / group) * head_dim, pos, out_h, &mut att);
+                if pos < 256 {
+                    let mut att = [0.0f32; 256];
+                    attend_head(q, kc, vc, kv_dim, (h / group) * head_dim, pos, out_h, &mut att[..=pos]);
+                } else {
+                    attend_head_online(q, kc, vc, kv_dim, (h / group) * head_dim, pos, out_h);
+                }
             });
 
             for t in 0..n {
@@ -592,21 +588,16 @@ impl<'m> Session<'m> {
 
             // ---- feed-forward block
             for t in 0..n {
-                rmsnorm(
-                    &mut b.xb[t * dim..(t + 1) * dim],
-                    &b.x[t * dim..(t + 1) * dim],
-                    &l.ffn_norm,
-                    c.rms_eps,
-                );
-                b.act_dim[t].set(&b.xb[t * dim..(t + 1) * dim]);
+                rmsnorm_into(&mut b.act_dim[t], &b.x[t * dim..(t + 1) * dim], &l.ffn_norm, c.rms_eps);
             }
             matmat(&mut b.gate[..n * ffn], &m.view(&l.w_gate), &b.act_dim[..n], &mut b.mm_scratch);
             matmat(&mut b.up[..n * ffn], &m.view(&l.w_up), &b.act_dim[..n], &mut b.mm_scratch);
-            for (g, u) in b.gate[..n * ffn].iter_mut().zip(&b.up[..n * ffn]) {
-                *g = silu(*g) * u;
-            }
             for t in 0..n {
-                b.act_ffn[t].set(&b.gate[t * ffn..(t + 1) * ffn]);
+                swiglu_into(
+                    &mut b.act_ffn[t],
+                    &b.gate[t * ffn..(t + 1) * ffn],
+                    &b.up[t * ffn..(t + 1) * ffn],
+                );
             }
             matmat(&mut b.tmp[..n * dim], &m.view(&l.w_down), &b.act_ffn[..n], &mut b.mm_scratch);
             for (x, d) in b.x[..n * dim].iter_mut().zip(&b.tmp[..n * dim]) {
@@ -616,8 +607,7 @@ impl<'m> Session<'m> {
 
         if want_logits {
             let last = n - 1;
-            rmsnorm(&mut self.xb, &b.x[last * dim..(last + 1) * dim], &m.out_norm, c.rms_eps);
-            self.act_dim.set(&self.xb);
+            rmsnorm_into(&mut self.act_dim, &b.x[last * dim..(last + 1) * dim], &m.out_norm, c.rms_eps);
             matvec(&mut self.logits, &m.view(&m.output), &self.act_dim);
         }
         self.pos += n;
@@ -641,8 +631,7 @@ impl<'m> Session<'m> {
 
         for (li, l) in m.layers.iter().enumerate() {
             // ---- attention block
-            rmsnorm(&mut self.xb, &self.x, &l.attn_norm, c.rms_eps);
-            self.act_dim.set(&self.xb);
+            rmsnorm_into(&mut self.act_dim, &self.x, &l.attn_norm, c.rms_eps);
             matvec(&mut self.q, &m.view(&l.wq), &self.act_dim);
             matvec(&mut self.k, &m.view(&l.wk), &self.act_dim);
             matvec(&mut self.v, &m.view(&l.wv), &self.act_dim);
@@ -714,22 +703,17 @@ impl<'m> Session<'m> {
             }
 
             // ---- feed-forward block (SwiGLU)
-            rmsnorm(&mut self.xb, &self.x, &l.ffn_norm, c.rms_eps);
-            self.act_dim.set(&self.xb);
+            rmsnorm_into(&mut self.act_dim, &self.x, &l.ffn_norm, c.rms_eps);
             matvec(&mut self.gate, &m.view(&l.w_gate), &self.act_dim);
             matvec(&mut self.up, &m.view(&l.w_up), &self.act_dim);
-            for (g, u) in self.gate.iter_mut().zip(&self.up) {
-                *g = silu(*g) * u;
-            }
-            self.act_ffn.set(&self.gate);
+            swiglu_into(&mut self.act_ffn, &self.gate, &self.up);
             matvec(&mut self.tmp_dim, &m.view(&l.w_down), &self.act_ffn);
             for (x, d) in self.x.iter_mut().zip(&self.tmp_dim) {
                 *x += d;
             }
         }
 
-        rmsnorm(&mut self.xb, &self.x, &m.out_norm, c.rms_eps);
-        self.act_dim.set(&self.xb);
+        rmsnorm_into(&mut self.act_dim, &self.x, &m.out_norm, c.rms_eps);
         matvec(&mut self.logits, &m.view(&m.output), &self.act_dim);
         self.pos += 1;
         Ok(&self.logits)
@@ -787,4 +771,113 @@ fn attend_head(
     }
 }
 
+/// Online (streaming) scaled dot-product attention avoiding `O(pos)` score allocation.
+fn attend_head_online(
+    q: &[f32],
+    kc: KvSlice<'_>,
+    vc: KvSlice<'_>,
+    kv_dim: usize,
+    kv_off: usize,
+    pos: usize,
+    out: &mut [f32],
+) {
+    let hd = q.len();
+    let scale = 1.0 / (hd as f32).sqrt();
+    let mut max_score = f32::NEG_INFINITY;
+    let mut denom = 0.0f32;
+    out.fill(0.0);
+    for t in 0..=pos {
+        let score = match kc {
+            KvSlice::F32(kbuf) => {
+                let s = t * kv_dim + kv_off;
+                vec_dot_f32(q, &kbuf[s..s + hd]) * scale
+            }
+            KvSlice::F16(kbuf) => {
+                let s = (t * kv_dim + kv_off) * 2;
+                dot_f16_f32(&kbuf[s..s + hd * 2], q) * scale
+            }
+        };
+        let new_max = max_score.max(score);
+        let alpha = if t == 0 { 0.0 } else { (max_score - new_max).exp() };
+        let beta = (score - new_max).exp();
+        denom = denom * alpha + beta;
+        match vc {
+            KvSlice::F32(vbuf) => {
+                let s = t * kv_dim + kv_off;
+                for (o, &v) in out.iter_mut().zip(&vbuf[s..s + hd]) {
+                    *o = (*o) * alpha + beta * v;
+                }
+            }
+            KvSlice::F16(vbuf) => {
+                let s = (t * kv_dim + kv_off) * 2;
+                for (o, chunk) in out.iter_mut().zip(vbuf[s..s + hd * 2].chunks_exact(2)) {
+                    let v = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    *o = (*o) * alpha + beta * v;
+                }
+            }
+        }
+        max_score = new_max;
+    }
+    if denom > 0.0 {
+        let inv = 1.0 / denom;
+        for o in out.iter_mut() {
+            *o *= inv;
+        }
+    }
+}
+
 const _: () = assert!(QK == 32);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn online_attention_matches_materialized_attention_over_long_context() {
+        let (hd, kv_dim, pos) = (32usize, 64usize, 4095usize);
+        let n_toks = pos + 1;
+        let q: Vec<f32> = (0..hd).map(|i| ((i as f32) * 0.17).sin() * 0.5).collect();
+        let kf: Vec<f32> = (0..n_toks * kv_dim).map(|i| ((i as f32) * 0.11).cos() * 0.4).collect();
+        let vf: Vec<f32> = (0..n_toks * kv_dim).map(|i| ((i as f32) * 0.23).sin() * 0.3).collect();
+
+        let mut kb16 = KvBuf::new(kf.len(), true);
+        let mut vb16 = KvBuf::new(vf.len(), true);
+        kb16.write(0, &kf);
+        vb16.write(0, &vf);
+
+        let mut out_mat = vec![0.0; hd];
+        let mut att = vec![0.0; n_toks];
+        attend_head(&q, KvSlice::F32(&kf), KvSlice::F32(&vf), kv_dim, 0, pos, &mut out_mat, &mut att);
+
+        let mut out_online_f32 = vec![0.0; hd];
+        attend_head_online(&q, KvSlice::F32(&kf), KvSlice::F32(&vf), kv_dim, 0, pos, &mut out_online_f32);
+        for (a, b) in out_mat.iter().zip(&out_online_f32) {
+            assert!((a - b).abs() < 1e-6, "f32 online mismatch: {a} vs {b}");
+        }
+
+        let mut out_mat_f16 = vec![0.0; hd];
+        attend_head(
+            &q,
+            kb16.slice(0, kf.len()),
+            vb16.slice(0, vf.len()),
+            kv_dim,
+            0,
+            pos,
+            &mut out_mat_f16,
+            &mut att,
+        );
+        let mut out_online_f16 = vec![0.0; hd];
+        attend_head_online(
+            &q,
+            kb16.slice(0, kf.len()),
+            vb16.slice(0, vf.len()),
+            kv_dim,
+            0,
+            pos,
+            &mut out_online_f16,
+        );
+        for (a, b) in out_mat_f16.iter().zip(&out_online_f16) {
+            assert!((a - b).abs() < 1e-6, "f16 online mismatch: {a} vs {b}");
+        }
+    }
+}

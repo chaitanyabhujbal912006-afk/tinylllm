@@ -297,7 +297,21 @@ pub fn matmat(out: &mut [f32], w: &WeightView, acts: &[Act], scratch: &mut Vec<f
     }
 }
 
-/// RMS normalization: `out = x / sqrt(mean(x^2) + eps) * weight` (f64 accumulation).
+/// RMS normalization written directly into `act.x`, followed by activation quantization.
+pub fn rmsnorm_into(act: &mut Act, x: &[f32], weight: &[f32], eps: f32) {
+    rmsnorm(&mut act.x, x, weight, eps);
+    act.requantize();
+}
+
+/// Fused `silu(gate) * up` written directly into `act.x`, followed by activation quantization.
+pub fn swiglu_into(act: &mut Act, gate: &[f32], up: &[f32]) {
+    debug_assert_eq!(act.x.len(), gate.len());
+    debug_assert_eq!(gate.len(), up.len());
+    for ((o, &g), &u) in act.x.iter_mut().zip(gate).zip(up) {
+        *o = silu(g) * u;
+    }
+    act.requantize();
+}
 pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
     debug_assert!(out.len() == x.len() && x.len() == weight.len());
     let ss: f64 = x.iter().map(|&v| (v as f64) * (v as f64)).sum();
@@ -441,7 +455,7 @@ unsafe fn hsum_f32x8(x: __m256) -> f32 {
 /// ggml-style silu (x / (1 + exp(-x))) using v_expf.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
 pub fn silu(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    x / (1.0 + (-x).exp())
 }
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
 pub fn silu(x: f32) -> f32 {
