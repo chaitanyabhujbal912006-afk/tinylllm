@@ -1,0 +1,46 @@
+[package]
+name = "tinyllm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.tinyllm]
+path = ".."
+
+[[bin]]
+name = "gguf_parse"
+path = "fuzz_targets/gguf_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tokenizer_roundtrip"
+path = "fuzz_targets/tokenizer_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sampler_input"
+path = "fuzz_targets/sampler_input.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone workspace so `cargo test` at the repository root does not require `libfuzzer-sys`.
+[workspace]
+members = ["."]

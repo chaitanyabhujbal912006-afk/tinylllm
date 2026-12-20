@@ -29,3 +29,25 @@ mark any item below as verified until run on matching hardware.
   and end-to-end tests (`kernels=avxvnni`). `Q8_0` and `dot2x4` prefill intentionally stay on
   `avx2` because AVX2 `dot2x4` prefill outperformed `avxvnni` on Raptor Lake and matches
   `llama.cpp` AVX2 reference semantics on `Q8_0`.
+
+## Fuzzing, Sanitizers, and Static Audits (Linux / Nightly Required)
+
+The repository includes `fuzz/` targets (`gguf_parse`, `tokenizer_roundtrip`, `sampler_input`,
+`http_request`) and seed corpora under `fuzz/corpus/`, plus in-tree deterministic corpus and
+mutation tests in `tests/fuzz_regressions.rs` (which run on `cargo test --release`). Full
+libFuzzer campaigns, Miri UB checks, and unsafe crate audits require `cargo-fuzz`, `cargo-geiger`,
+and `nightly` + `miri` (not installed locally / blocked by offline TLS in this environment):
+
+```bash
+# Run each fuzz target for 10 minutes on Linux/macOS with clang + libFuzzer:
+cargo +nightly fuzz run gguf_parse -- -max_total_time=600
+cargo +nightly fuzz run tokenizer_roundtrip -- -max_total_time=600
+cargo +nightly fuzz run sampler_input -- -max_total_time=600
+cargo +nightly fuzz run http_request -- -max_total_time=600
+
+# Run Miri on unsafe GGUF / quant kernel unit tests:
+cargo +nightly miri test --lib gguf:: quant::
+
+# Verify zero unsafe outside gguf and quant across tinyllm + inspect dependencies:
+cargo geiger --all-features
+```
