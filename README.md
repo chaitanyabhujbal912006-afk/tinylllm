@@ -1,117 +1,112 @@
 # tinyllm
 
+[![CI](https://github.com/chaitanyabhujbal912006-afk/tinylllm/actions/workflows/ci.yml/badge.svg)](https://github.com/chaitanyabhujbal912006-afk/tinylllm/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A **from-scratch LLM inference engine in Rust**. No PyTorch, no `candle`, no `llama.cpp` bindings:
-it memory-maps a GGUF model file and generates text with code in this repository.
+it memory-maps a GGUF model file and generates text, benchmarks throughput, serves an OpenAI-compatible
+HTTP/SSE API, and optionally exposes a stateless MCP `2026-07-28` server with code in this repository.
 
 ```text
-GGUF file ──mmap──▶ model (forward pass) ──▶ sampler ──▶ tokenizer ──▶ text
-                      │  RMSNorm · RoPE · GQA attention · SwiGLU · KV cache
-                      └─ quantized kernels: Q8_0 / Q4_0 / Q2_K..Q6_K / F16 / F32 (AVX2 + scalar)
+GGUF file ──mmap──▶ model (forward + prefill) ──▶ sampler ──▶ tokenizer ──▶ CLI / HTTP / MCP
+                      │  RMSNorm · RoPE · GQA attention · SwiGLU · F32/F16 KV cache
+                      └─ SIMD kernels: Q8_0 / Q4_0 / Q2_K..Q6_K / F16 / F32 (AVX2/AVX-VNNI/NEON/Scalar)
 ```
 
-* **Parser:** hardened GGUF v2/v3 reader (every length bounds-checked; fuzz-style tests).
-* **Tokenizer:** SentencePiece (`llama`) and GPT-2 byte-level BPE (`gpt2`, supporting `llama3`/`llama-bpe`, `qwen2`, `gpt-2`, and `default` pre-tokenizers).
-* **Chat:** GGUF `tokenizer.chat_template` detection (`ChatML`, `Llama-3`, `Zephyr`/`TinyLlama`, `Llama-2`, `Mistral`, `Gemma`, `Phi-3/4`) with prompt-injection isolation (`parse_special = false` on message content).
-* **Math:** hand-written RMSNorm, RoPE (adjacent-pair *and* split-half), grouped-query attention,
-  SwiGLU, KV cache, batched prompt prefill.
-* **Quantization:** `Q8_0`, `Q4_0`, and K-quants (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) with `Q8_0`
-  and `Q8_K` activation quantization, AVX2 kernels with runtime detection and a portable scalar fallback.
-* **Sampling:** greedy, temperature, top-k, top-p, repetition penalty, seeded and reproducible.
-* **Serving:** dependency-light OpenAI-compatible HTTP server (`/v1/completions`, `/v1/chat/completions`,
-  SSE streaming, API key, hard limits), plus an optional stateless **MCP server** (`tinyllm mcp`,
-  spec revision `2026-07-28`, `--features mcp`).
-* **Architectures:** `llama` (LLaMA/Mistral-style) and `qwen2` (biases + NeoX-style RoPE).
+## 30-second quickstart
 
-> **Status: v0.1, verified on 11 synthetic models (incl. K-quants `Q2_K`–`Q6_K` and GPT-2 BPE) + TinyLlama-1.1B-Chat-v1.0 (`Q8_0` & `Q4_0`/`Q6_K`).**
-> The engine's logits match llama.cpp to ~2.3e-7–6.8e-6 on ten generated models (64-dim `F32`/`F16`/`Q8_0`/`Q4_0`/`Qwen2`
-> and 256-dim `Q2_K`–`Q6_K`), and the tokenizer is identical to `llama-tokenize` on 1590/1590 cases
-> across SPM and all four BPE pre-tokenizers (see [docs/VERIFICATION.md](docs/VERIFICATION.md)). Real-model verification on
-> TinyLlama-1.1B-Chat-v1.0 (`Q8_0` and `Q4_0` with `Q6_K` `output.weight`) shows:
-> tokenizer 100 % match on 6 prompts; top-1 logits 94–100 % agreement; greedy 64-token
-> equality on 3/6 prompts (divergences are first-max ties within float noise).
-
-## Build
-
-Requires Rust 1.75+.
+Requires Rust `1.75+`.
 
 ```bash
 cargo build --release
-./target/release/tinyllm --help
+./target/release/tinyllm gen models/tinyllama-1.1b-chat-v1.0.Q4_0.gguf \
+  -p "The capital of France is" -n 32 --temp 0 --kv-f16 --repack --stats
+
+# Or run the automated end-to-end tour (uses a local GGUF or creates a tiny synthetic fixture):
+bash scripts/demo.sh
 ```
 
-## Get a model
+See [docs/demo.md](docs/demo.md) for full CLI + HTTP + SSE walkthrough output and
+[docs/blog/how-tinyllm-works.md](docs/blog/how-tinyllm-works.md) for the deep dive.
 
-tinyllm needs a GGUF file whose weights are `F32`, `F16`, `Q4_0`, `Q8_0`, or K-quants
-(`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`), architecture `llama` or `qwen2`, and a SentencePiece (`llama`)
-or GPT-2 byte-level BPE (`gpt2`: Llama-3, Qwen2, GPT-2, ...) vocabulary. If you have
-an unsupported quant or F16 file, produce a supported one with llama.cpp's quantizer:
+## Capabilities & architecture
+
+* **Parser:** hardened GGUF v2/v3 reader (`mmap`, bounds-checked strings/arrays/tensors, fuzz corpus + regressions).
+* **Security boundary:** `#![forbid(unsafe_code)]` across every module except `src/gguf.rs` (`mmap`) and `src/quant.rs` (SIMD intrinsics); see [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) and [SECURITY.md](SECURITY.md).
+* **Tokenizer:** SentencePiece (`llama`) and GPT-2 byte-level BPE (`gpt2`: `llama3`/`llama-bpe`, `qwen2`, `gpt-2`, `default`).
+* **Chat:** GGUF `tokenizer.chat_template` detection (`ChatML`, `Llama-3`, `Zephyr`/`TinyLlama`, `Llama-2`, `Mistral`, `Gemma`, `Phi-3/4`) with prompt-injection isolation (`parse_special = false` on user/assistant text).
+* **Quantization & SIMD:** `Q8_0`, `Q4_0`, `F16`, `F32`, and K-quants (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) with `Q8_0`/`Q8_K` activation quantization, opt-in 4-row repacking (`--repack`), runtime dispatch (AVX2/FMA/F16C, VEX AVX-VNNI `Q4_0` decode, ARM NEON `+dotprod`, gated AVX-512 VNNI), and portable scalar fallback.
+* **Attention & KV cache:** GQA attention, adjacent-pair & NeoX split-half RoPE, blocked 64-key online softmax, `--kv-f16` with AVX2 `axpy_f16`.
+* **Sampling:** greedy (`--temp 0`), temperature, top-k, top-p, repetition penalty, seeded and reproducible.
+* **Serving & MCP:** OpenAI-compatible HTTP/SSE server (`/v1/completions`, `/v1/chat/completions`, `/v1/models`, `/health`) with `--api-key` and slow-loris/write deadlines, plus optional stateless MCP `2026-07-28` (`--features mcp`; see [docs/MCP.md](docs/MCP.md)).
+
+## Verification
+
+Three independent implementations run on identical weights and tokens: **tinyllm**, a pure
+**NumPy reference** (`tools/reference_forward.py`), and real **llama.cpp**
+(`tools/llamacpp_logits.cpp`). Weights come from the official `gguf` Python writer. Details in
+[docs/VERIFICATION.md](docs/VERIFICATION.md).
+
+### Synthetic models (10 variants, 18 positions each)
+
+| model variant | tinyllm vs llama.cpp (max abs logit error) | tinyllm vs NumPy | top-1 agreement |
+|---|---|---|---|
+| `F32` (64-dim) | `4.5e-6` | `4.3e-6` | 100 % |
+| `F16` (64-dim) | `5.7e-6` | `5.7e-6` | 100 % |
+| `Q8_0` (tied embeddings) | `2.4e-7` | `2.4e-6` | 100 % |
+| `Q4_0` (mixed with `Q8_0` output) | `2.3e-7` | `2.1e-6` | 100 % |
+| `Qwen2` (NeoX RoPE + biases) | `4.4e-6` | `4.8e-6` | 100 % |
+| `Q2_K` / `Q3_K` / `Q4_K` / `Q5_K` / `Q6_K` (256-dim) | `2.9e-6–5.7e-6` | `5.2e-6–7.2e-6` | 100 % |
+
+* **Tokenizer parity:** `1590/1590` cases identical to `llama-tokenize` across SPM and `llama-bpe`,
+  `qwen2`, `gpt-2`, and `default` BPE (`tools/compare_tokenizer.py --bpe-suite`).
+* **Real pretrained model (`TinyLlama-1.1B-Chat-v1.0 Q8_0`, 6 prompts):** `100 %` tokenizer match,
+  `97.9–100 %` top-1 logit agreement, and `64/64` exact greedy token equality on 3/6 prompts
+  (the remaining 3 diverge at tie-breaks where top-2 logits differ by `< 0.12`).
+
+## Performance (measured vs `llama.cpp`)
+
+Measured on Windows 11 (`Intel Core i7-13620H`, AVX2 / AVX-VNNI) against `llama-bench` (`ead0e29`,
+MSVC AVX2 build). Full tables, hardware caveats, `--repack` RAM trade-offs, and methodology live in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md). Charts are generated cleanly by `python scripts/plot_benchmarks.py`:
+
+![tinyllm vs llama.cpp prefill and decode throughput](docs/img/prefill_decode_comparison.svg)
+
+| scenario | tinyllm (`pp / tg` tok/s) | llama.cpp (`pp / tg` tok/s) | ratio (`pp / tg`) | notes |
+|---|---|---|---|---|
+| `125M Q8_0` (1T, `--repack`) | `293.1 / 108.8` | `565.2 / 156.4` | `0.52 / 0.70` | best of 3 (`mmap`: `289.9 / 100.9`) |
+| `125M Q4_0` (1T, `--repack`) | `307.5 / 139.2` | `725.2 / 249.8` | `0.42 / 0.56` | `+15.8% pp / +13.8% tg` over mmap |
+| `125M Q4_K_M` (1T, `mmap`) | `319.2 / 120.4` | `1015.8 / 141.9` | `0.31 / 0.85` | super-block K-quants |
+| `TinyLlama-1.1B Q8_0` (4T, `mmap`) | **`73.9 / 17.3`** | `57.3 / 18.7` | **`1.29 / 0.92`** | `--repack` hurts here (`16 GiB` paging) |
+| `TinyLlama-1.1B Q4_0` (4T, `--repack`) | `63.4 / 31.4` | `169.4 / 35.3` | `0.37 / 0.89` | `69.5 / 33.2` isolated single run |
+| `125M Q4_0` 4k ctx (`--kv-f16 --repack`, 4T) | **`279.6 / 97.5`** | `289.8 / 79.5` | **`0.96 / 1.23`** | `96 MiB` KV cache vs `192 MiB` F32 |
+
+![Long-context 4k optimization](docs/img/long_context_4k.svg)
+
+![Multi-thread scaling 1/2/4/8 threads](docs/img/thread_scaling.svg)
+
+## CLI, HTTP server, MCP, and library usage
 
 ```bash
-llama-quantize model-f16.gguf model-q8_0.gguf Q8_0     # or Q4_0
+# Inspect GGUF metadata & tensor types
+tinyllm info model-q4_0.gguf --tensors
+
+# Greedy generation & interactive chat
+tinyllm gen model-q4_0.gguf -p "The capital of France is" -n 48 --temp 0 --kv-f16 --repack --stats
+tinyllm chat model-q4_0.gguf --system "You are helpful." -n 256 --kv-f16
+
+# Benchmark (--json supported)
+tinyllm bench model-q4_0.gguf --pp 64 --tg 64 --threads 4 --kv-f16 --repack --json
+
+# OpenAI-compatible HTTP/SSE server (TINYLLM_API_KEY required on non-loopback binds)
+tinyllm serve model-q4_0.gguf --addr 127.0.0.1:8080 --kv-f16
+
+# Stateless MCP 2026-07-28 server (requires --features mcp)
+cargo run --release --features mcp -- mcp model-q4_0.gguf
+cargo run --release --features mcp -- mcp model-q4_0.gguf --http 127.0.0.1:8090
 ```
 
-Check the license of any model before using or redistributing it.
-
-## Use
-
-```bash
-# Inspect a model
-tinyllm info model-q8_0.gguf --tensors
-
-# Generate (greedy: --temp 0). Stats go to stderr.
-tinyllm gen model-q8_0.gguf -p "The capital of France is" -n 48 --temp 0 --stats
-
-# Sample with a fixed seed
-tinyllm gen model-q8_0.gguf -p "Once upon a time" -n 100 --temp 0.8 --top-p 0.95 --seed 7
-
-# Interactive chat (auto-detects GGUF chat template)
-tinyllm chat model-q8_0.gguf --system "You are helpful." -n 256
-
-# Token ids (compatible with llama.cpp's tokenizer for SPM & BPE vocabularies)
-tinyllm tokenize model-q8_0.gguf -p "hello world"
-
-# Throughput
-tinyllm bench model-q8_0.gguf --pp 128 --tg 64 --threads 4 --repack
-```
-
-### MCP server (spec `2026-07-28`)
-
-Build with `--features mcp` for stateless Model Context Protocol support over stdio or Streamable HTTP
-(`complete`, `tokenize`, `detokenize`, `model_info`; see [docs/MCP.md](docs/MCP.md)):
-
-```bash
-cargo build --release --features mcp
-tinyllm mcp model-q4_0.gguf                       # stdio (default)
-tinyllm mcp model-q4_0.gguf --http 127.0.0.1:8090 # stateless Streamable HTTP (/mcp)
-```
-
-### HTTP server
-
-```bash
-export TINYLLM_API_KEY=change-me          # required if you bind a non-loopback address
-tinyllm serve model-q8_0.gguf --addr 127.0.0.1:8080
-
-curl -s localhost:8080/v1/completions \
-  -H "Authorization: Bearer $TINYLLM_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"prompt":"Hello","max_tokens":32,"temperature":0}'
-
-# Server-sent events:
-curl -sN localhost:8080/v1/completions -H "Authorization: Bearer $TINYLLM_API_KEY" \
-  -d '{"prompt":"Hello","max_tokens":32,"stream":true}'
-
-# OpenAI chat completions (streaming or non-streaming):
-curl -s localhost:8080/v1/chat/completions \
-  -H "Authorization: Bearer $TINYLLM_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
-```
-
-Server safety defaults: binds to loopback, refuses non-loopback binds without an API key,
-constant-time key comparison, 1 MiB body / 16 KiB header limits, 15 s total request deadline (slow-loris safe), capped
-connections, `max_tokens` capped, generation serialized (the engine already uses all cores),
-chunked request bodies rejected (no request-smuggling ambiguity). It is a small server for local
-and trusted-network use, not an internet-facing gateway; put TLS and rate limiting in front of it.
-
-### As a library
+As a Rust library:
 
 ```rust
 use tinyllm::{generate::{generate, GenOptions}, model::{Model, Session},
@@ -126,90 +121,59 @@ generate(&mut session, &tok, "The meaning of life is", &GenOptions::default(), &
 # Ok::<(), tinyllm::Error>(())
 ```
 
-## How correct is it?
+## Honest comparison with `llama.cpp`
 
-Three independent implementations are compared on identical weights and tokens:
-**tinyllm**, a short **NumPy reference** (`tools/reference_forward.py`), and real **llama.cpp**
-(`tools/llamacpp_logits.cpp`). Weights come from the official `gguf` Python writer.
-
-### Synthetic models (71 tests, exact input/output matching)
-
-| model variant | tinyllm vs llama.cpp (max abs logit error) | top-1 agreement |
+| Area | `tinyllm` | `llama.cpp` |
 |---|---|---|
-| F32 | 6.8e-6 | 100 % |
-| F16 | 4.5e-6 | 100 % |
-| Q8_0 (tied embeddings) | 2.4e-7 | 100 % |
-| Q4_0 (mixed with Q8_0 output) | 2.3e-7 | 100 % |
-| Qwen2 (NeoX RoPE + biases) | 5.6e-6 | 100 % |
-| Q2_K / Q3_K / Q4_K / Q5_K / Q6_K (256-dim) | 2.9e-6–5.7e-6 | 100 % |
+| Scope & size | Pure Rust (`3` runtime deps, ~10.2k LOC in `src/`), easy to audit | Full C++/CUDA/Metal/Vulkan ecosystem, hundreds of KLOC |
+| Memory safety | `#![forbid(unsafe_code)]` outside `gguf` mmap + `quant` SIMD | C/C++ with manual bounds/lifetime management |
+| Architectures & quants | `llama`, `qwen2`; `F32/F16/Q8_0/Q4_0/Q2_K..Q6_K` | Dozens of architectures; `IQ*`, `BF16`, `MoE`, vision, LoRA |
+| CPU speed | Competitive on memory-bound decode (`0.89–1.39x`) and 4k `--kv-f16` (`0.96 / 1.23x`) | Faster prefill (`2–3x`) via `4x8` register tiles & persistent barriers |
+| Hardware backends | CPU (`AVX2`/`AVX-VNNI`/`AVX-512` gated/`NEON`/scalar) | CPU + CUDA + Metal + Vulkan + SYCL + RPC |
+| Agent integration | Built-in stateless MCP `2026-07-28` (`--features mcp`) + OpenAI HTTP/SSE | OpenAI HTTP server (`llama-server`); MCP via external adapters |
 
-### Real pretrained model (TinyLlama-1.1B-Chat-v1.0 Q8_0, TheBloke, Apache-2.0)
+## What I learned
 
-| prompt | tokens | tokenizer match | top-1 agreement | max abs logit error | greedy 64 ids |
-|---|---|---|---|---|---|
-| English ("The capital of France is") | 6 | ✓ | 100 % | 1.98e-1 | diverges at idx 8 (tie) |
-| Code (Python function) | 51 | ✓ | 100 % | 1.19 | **64/64 identical** |
-| Non-ASCII (Japanese + accented) | 47 | ✓ | 97.9 % | 3.07e-1 | **64/64 identical** |
-| Long (310 tokens) | 310 | ✓ | 99.7 % | 2.95e-1 | **64/64 identical** |
-| Special tokens (chat template) | 27 | ✓ | 100 % | 4.71e-1 | diverges at idx 11 (tie) |
-| Numbers / math | 47 | ✓ | 97.9 % | 3.21e-1 | diverges at idx 34 (tie) |
+1. **Integer SIMD edge cases dominate subtle accuracy bugs:** AVX2 `_mm256_sign_epi8`, EVEX vs VEX
+   AVX-VNNI intrinsic lowering (`_mm256_dpbusd_avx_epi32`), and tie-breaking in activation
+   quantization all needed exhaustive `0..=255` tests and three-way NumPy/`llama.cpp` comparison.
+2. **Memory layout often beats clever arithmetic:** 4-row streaming (`dot4`), adaptive Rayon chunk
+   sizing on hybrid P+E cores, and 64-key blocked online softmax with `--kv-f16` each delivered
+   larger real-world speedups than micro-optimizing single dot products.
+3. **Repacking is not free:** duplicating `1.09 GiB` of `Q8_0` weights on a `16 GiB` desktop pushed
+   working memory into paging (`73.9 -> 26.4 pp tok/s`), proving why opt-in flags belong behind real
+   memory-pressure benchmarks.
 
-Divergences occur at tie-breaks where top-2 logits differ by <0.12 in both engines (within
-float noise). The larger logit errors (0.2–1.2) are Q8_0 activation-quantization amplification
-of sub-ulp float differences, not architectural bugs — F16-converted weights match to 8e-5.
+## Repository layout
 
-Reproduce with:
-```bash
-# synthetic
-tools/verify_against_llamacpp.ps1          # Windows (MSVC)
-tools/verify_against_llamacpp.sh           # Linux/macOS (g++)
-# real model (requires TINYLLM_TEST_MODEL env var)
-python tools/verify_real_model.py --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf ...
-```
-
-
-## Performance (honest numbers)
-
-Measured on one CPU core (x86-64, AVX2) with a generated 125M-parameter model, against
-`llama-bench` built from llama.cpp master on the same machine (AVX2 build, 1 thread, best of 5).
-Details and caveats in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-| | prefill (64 tok) | decode (64 tok) |
-|---|---|---|
-| Q8_0 tinyllm / llama.cpp | 274 / 429 tok/s (64 %) | 55 / 68 tok/s (81 %) |
-| Q4_0 tinyllm / llama.cpp | 219 / 499 tok/s (44 %) | 103 / 119 tok/s (86 %) |
-
-So: the same order of magnitude as llama.cpp, not faster. The remaining gap (mostly prefill) is
-tiled GEMM kernels over repacked weights; it is item P4 in the agent prompts.
-
-## Layout
-
-```
-src/gguf.rs        GGUF parser (mmap, bounds checks)         src/quant.rs   f16, Q8_0/Q4_0, K-quants, kernels
+```text
+src/gguf.rs        GGUF parser (mmap, bounds checks)         src/quant.rs   f16, Q8_0/Q4_0, K-quants, SIMD kernels
 src/tokenizer.rs   SPM + GPT-2 BPE tokenizers, UTF-8 stream  src/ops.rs     matvec/matmat, norm, rope
 src/chat.rs        chat templates + injection defense        src/model.rs   config, weights, forward + prefill
 src/generate.rs    generation loop                           src/sampler.rs token sampling
-src/server.rs      HTTP server (/completions, /chat/...)     src/mcp.rs     stateless MCP 2026-07-28 server (`mcp`)
-src/main.rs        CLI (`gen`, `chat`, `serve`, `mcp`, ...)
+src/server.rs      HTTP/SSE server (/v1/chat/completions)    src/mcp.rs     stateless MCP 2026-07-28 server (`mcp`)
+src/main.rs        CLI (`info`, `gen`, `chat`, `bench`, `serve`, `mcp`)
+fuzz/              4 libFuzzer harnesses + seed corpora
+scripts/           benchmark SVG plotter (plot_benchmarks.py) + end-to-end demo (demo.sh)
 tools/             fixture generators, NumPy reference, llama.cpp comparison tools
-tests/             90+ tests + 3 gated real-model tests (numerical ref, BPE, HTTP, MCP, fuzzing)
-docs/              architecture, verification log, benchmarks, MCP guide, roadmap
+tests/             101 non-gated + 3 gated real-model tests (unit, ref, BPE, HTTP, MCP, fuzz regressions)
+docs/              architecture, verification log, benchmarks, blog, MCP, security model, roadmap
 ```
 
 ## Develop
 
 ```bash
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --release
-cargo run --release --example kernel_bench       # kernel micro-benchmark
-python tools/make_tiny_models.py tests/fixtures  # regenerate fixtures (pip install numpy gguf)
-python tools/make_expected.py tests/fixtures     # regenerate expected logits from the NumPy reference
+cargo fmt --check
+cargo clippy --features mcp --all-targets -- -D warnings
+cargo test --release --features mcp
+python scripts/plot_benchmarks.py
 ```
 
 ## Known limitations
 
-* No IQ-quants (`IQ2`, `IQ3`, `IQ4`), no BF16, no MoE, no GPU.
-* Chat templating uses family detection rather than full arbitrary Jinja2 execution (custom tool-call/macro templates fall back or error cleanly; see [docs/DECISIONS.md](docs/DECISIONS.md)).
-* x86-64 AVX2/AVX-VNNI, AVX-512 VNNI (compiled, untested locally), ARM NEON (`+dotprod` `vdotq_s32` on CI `macos-14`), and portable scalar fallback (see [docs/TODO_HUMAN.md](docs/TODO_HUMAN.md)).
+* No IQ-quants (`IQ2`, `IQ3`, `IQ4`), no BF16, no MoE, no GPU backends.
+* Chat templating uses GGUF family detection rather than full arbitrary Jinja2 execution (see [docs/DECISIONS.md](docs/DECISIONS.md)).
+* Untested hardware paths (`avx512vnni`, `aarch64` NEON locally, Linux `cargo-fuzz` 10-min runs, `miri`, `cargo-geiger`) are explicitly tracked in [docs/TODO_HUMAN.md](docs/TODO_HUMAN.md).
 * The mmap'd model file must not be modified or truncated while running.
 
 ## License
