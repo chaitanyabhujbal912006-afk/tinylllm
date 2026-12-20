@@ -76,7 +76,15 @@ impl Act {
 }
 
 const PAR_MIN_ROWS: usize = 128;
-const ROWS_PER_TASK: usize = 16;
+
+fn task_rows(rows: usize) -> usize {
+    let threads = rayon::current_num_threads();
+    if rows < PAR_MIN_ROWS || threads <= 1 {
+        return rows;
+    }
+    let raw = (rows / (threads * 4)).clamp(16, 128);
+    raw.div_ceil(4) * 4
+}
 
 /// `out = W * act`. Parallelized over output rows for large matrices.
 pub fn matvec(out: &mut [f32], w: &WeightView, act: &Act) {
@@ -171,12 +179,11 @@ pub fn matvec_packed(out: &mut [f32], w: &WeightView, act: &Act, packed: Option<
         }
     };
 
-    if w.rows < PAR_MIN_ROWS {
+    let chunk_rows = task_rows(w.rows);
+    if chunk_rows >= w.rows {
         block(0, out);
     } else {
-        out.par_chunks_mut(ROWS_PER_TASK)
-            .enumerate()
-            .for_each(|(ci, chunk)| block(ci * ROWS_PER_TASK, chunk));
+        out.par_chunks_mut(chunk_rows).enumerate().for_each(|(ci, chunk)| block(ci * chunk_rows, chunk));
     }
 }
 
@@ -395,13 +402,14 @@ pub fn matmat_packed(
             k += 1;
         }
     };
-    if w.rows < PAR_MIN_ROWS {
+    let chunk_rows = task_rows(w.rows);
+    if chunk_rows >= w.rows {
         block(0, &mut scratch[..]);
     } else {
         scratch
-            .par_chunks_mut(ROWS_PER_TASK * n)
+            .par_chunks_mut(chunk_rows * n)
             .enumerate()
-            .for_each(|(ci, chunk)| block(ci * ROWS_PER_TASK, chunk));
+            .for_each(|(ci, chunk)| block(ci * chunk_rows, chunk));
     }
     for r in 0..w.rows {
         for t in 0..n {

@@ -1847,6 +1847,27 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn axpy_f16(out: &mut [f32], v_f16: &[u8], weight: f32) {
+        let n = out.len();
+        assert!(v_f16.len() >= n * 2);
+        let wv = _mm256_set1_ps(weight);
+        let mut i = 0;
+        let op = out.as_mut_ptr();
+        let vp = v_f16.as_ptr();
+        while i + 8 <= n {
+            let v0 = _mm256_cvtph_ps(_mm_loadu_si128(vp.add(i * 2) as *const __m128i));
+            let o0 = _mm256_loadu_ps(op.add(i));
+            _mm256_storeu_ps(op.add(i), _mm256_fmadd_ps(wv, v0, o0));
+            i += 8;
+        }
+        while i < n {
+            let c = &v_f16[i * 2..i * 2 + 2];
+            out[i] += weight * super::f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_packed4_q8_0_q8_0(w_tile: &[u8], x: &[u8], nblocks: usize) -> [f32; 4] {
         const TILE: usize = 136; // 8B scales + 4 * 32B i8
         assert!(w_tile.len() >= nblocks * TILE && x.len() >= nblocks * Q8_0_BYTES);
@@ -3203,6 +3224,20 @@ pub fn dot4_f32_bytes(w: &[u8], row_bytes: usize, x: &[f32]) -> [f32; 4] {
     }
     #[allow(unreachable_code)]
     std::array::from_fn(|r| dot_f32_bytes_scalar(&w[r * row_bytes..], x))
+}
+
+/// Accumulate `out[i] += weight * f16_to_f32(v_f16[i])`.
+#[inline]
+pub fn axpy_f16(out: &mut [f32], v_f16: &[u8], weight: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: feature presence checked just above; slice lengths asserted inside.
+        return unsafe { avx2::axpy_f16(out, v_f16, weight) };
+    }
+    assert!(v_f16.len() >= out.len() * 2);
+    for (o, c) in out.iter_mut().zip(v_f16.chunks_exact(2)) {
+        *o += weight * f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+    }
 }
 
 /// Byte stride of one 4-row repacked tile (`Q8_0x4`: 136B/block; `Q4_0x4`: 72B/block).

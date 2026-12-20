@@ -24,6 +24,7 @@ def main():
     ap.add_argument("--kv", type=int, default=4)
     ap.add_argument("--ffn", type=int, default=2048)
     ap.add_argument("--vocab", type=int, default=32000)
+    ap.add_argument("--ctx", type=int, default=2048)
     a = ap.parse_args()
     qt = {"q8_0": Q.Q8_0, "q4_0": Q.Q4_0, "f16": Q.F16}[a.type]
     hd = a.dim // a.heads
@@ -37,7 +38,7 @@ def main():
 
     w = gguf.GGUFWriter(a.out, "llama")
     w.add_name("bench-synthetic")
-    w.add_context_length(2048)
+    w.add_context_length(a.ctx)
     w.add_embedding_length(a.dim)
     w.add_block_count(a.layers)
     w.add_feed_forward_length(a.ffn)

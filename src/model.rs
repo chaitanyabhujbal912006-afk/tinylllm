@@ -9,7 +9,7 @@ use crate::ops::{
     matmat_packed, matvec_packed, rmsnorm_into, rope_head, rope_inv_freq, swiglu_into, vec_dot_f32, Act,
     WeightView,
 };
-use crate::quant::{dequantize_row, dot_f16_f32, f16_to_f32, f32_to_f16, pack_weights_x4, QK};
+use crate::quant::{axpy_f16, dequantize_row, dot_f16_f32, f32_to_f16, pack_weights_x4, QK};
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -799,16 +799,13 @@ fn attend_head(
         KvSlice::F16(vbuf) => {
             for (t, &p) in att.iter().enumerate().take(pos + 1) {
                 let s = (t * kv_dim + kv_off) * 2;
-                for (o, chunk) in out.iter_mut().zip(vbuf[s..s + hd * 2].chunks_exact(2)) {
-                    let v = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
-                    *o += p * v;
-                }
+                axpy_f16(out, &vbuf[s..s + hd * 2], p);
             }
         }
     }
 }
 
-/// Online (streaming) scaled dot-product attention avoiding `O(pos)` score allocation.
+/// Blockwise online scaled dot-product attention avoiding `O(pos)` score allocation.
 fn attend_head_online(
     q: &[f32],
     kc: KvSlice<'_>,
@@ -818,43 +815,80 @@ fn attend_head_online(
     pos: usize,
     out: &mut [f32],
 ) {
+    const BLOCK: usize = 64;
     let hd = q.len();
     let scale = 1.0 / (hd as f32).sqrt();
     let mut max_score = f32::NEG_INFINITY;
     let mut denom = 0.0f32;
+    let mut scores = [0.0f32; BLOCK];
     out.fill(0.0);
-    for t in 0..=pos {
-        let score = match kc {
+
+    let total = pos + 1;
+    let mut t0 = 0;
+    while t0 < total {
+        let len = (total - t0).min(BLOCK);
+        let mut block_max = f32::NEG_INFINITY;
+        match kc {
             KvSlice::F32(kbuf) => {
-                let s = t * kv_dim + kv_off;
-                vec_dot_f32(q, &kbuf[s..s + hd]) * scale
-            }
-            KvSlice::F16(kbuf) => {
-                let s = (t * kv_dim + kv_off) * 2;
-                dot_f16_f32(&kbuf[s..s + hd * 2], q) * scale
-            }
-        };
-        let new_max = max_score.max(score);
-        let alpha = if t == 0 { 0.0 } else { (max_score - new_max).exp() };
-        let beta = (score - new_max).exp();
-        denom = denom * alpha + beta;
-        match vc {
-            KvSlice::F32(vbuf) => {
-                let s = t * kv_dim + kv_off;
-                for (o, &v) in out.iter_mut().zip(&vbuf[s..s + hd]) {
-                    *o = (*o) * alpha + beta * v;
+                for (j, sc) in scores[..len].iter_mut().enumerate() {
+                    let s = (t0 + j) * kv_dim + kv_off;
+                    let v = vec_dot_f32(q, &kbuf[s..s + hd]) * scale;
+                    *sc = v;
+                    if v > block_max {
+                        block_max = v;
+                    }
                 }
             }
-            KvSlice::F16(vbuf) => {
-                let s = (t * kv_dim + kv_off) * 2;
-                for (o, chunk) in out.iter_mut().zip(vbuf[s..s + hd * 2].chunks_exact(2)) {
-                    let v = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
-                    *o = (*o) * alpha + beta * v;
+            KvSlice::F16(kbuf) => {
+                for (j, sc) in scores[..len].iter_mut().enumerate() {
+                    let s = ((t0 + j) * kv_dim + kv_off) * 2;
+                    let v = dot_f16_f32(&kbuf[s..s + hd * 2], q) * scale;
+                    *sc = v;
+                    if v > block_max {
+                        block_max = v;
+                    }
                 }
             }
         }
-        max_score = new_max;
+
+        if t0 == 0 {
+            max_score = block_max;
+        } else if block_max > max_score {
+            let alpha = (max_score - block_max).exp();
+            denom *= alpha;
+            for o in out.iter_mut() {
+                *o *= alpha;
+            }
+            max_score = block_max;
+        }
+
+        let mut wsum = 0.0f32;
+        for sc in scores[..len].iter_mut() {
+            let w = (*sc - max_score).exp();
+            *sc = w;
+            wsum += w;
+        }
+        denom += wsum;
+
+        match vc {
+            KvSlice::F32(vbuf) => {
+                for (j, &w) in scores[..len].iter().enumerate() {
+                    let s = (t0 + j) * kv_dim + kv_off;
+                    for (o, &v) in out.iter_mut().zip(&vbuf[s..s + hd]) {
+                        *o += w * v;
+                    }
+                }
+            }
+            KvSlice::F16(vbuf) => {
+                for (j, &w) in scores[..len].iter().enumerate() {
+                    let s = ((t0 + j) * kv_dim + kv_off) * 2;
+                    axpy_f16(out, &vbuf[s..s + hd * 2], w);
+                }
+            }
+        }
+        t0 += len;
     }
+
     if denom > 0.0 {
         let inv = 1.0 / denom;
         for o in out.iter_mut() {
