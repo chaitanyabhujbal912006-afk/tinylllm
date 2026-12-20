@@ -8,6 +8,8 @@ pub mod chat;
 pub mod error;
 pub mod generate;
 pub mod gguf;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod model;
 pub mod ops;
 pub mod quant;

@@ -31,8 +31,10 @@ USAGE:
   tinyllm bench <model.gguf> [--pp 64] [--tg 64] [--reps 3] [--threads N] [--kv-f16] [--repack] [--json]
   tinyllm serve <model.gguf> [--addr 127.0.0.1:8080] [--api-key KEY] [--ctx N]
                              [--max-tokens N] [--model-name NAME] [--threads N] [--kv-f16] [--repack]
+  tinyllm mcp <model.gguf> [--http ADDR] [--token TOKEN] [--ctx N] [--max-tokens N]
+                           [--timeout-ms N] [--threads N] [--kv-f16] [--repack]  (requires --features mcp)
 
-The server reads TINYLLM_API_KEY if --api-key is not given.";
+The server reads TINYLLM_API_KEY if --api-key is not given; mcp reads TINYLLM_MCP_TOKEN or TINYLLM_API_KEY.";
 
 /// Flags that take a value. Everything else starting with `-` is a boolean switch.
 const VALUE_FLAGS: &[&str] = &[
@@ -55,6 +57,9 @@ const VALUE_FLAGS: &[&str] = &[
     "--api-key",
     "--max-tokens",
     "--model-name",
+    "--http",
+    "--token",
+    "--timeout-ms",
 ];
 
 struct Args {
@@ -414,11 +419,59 @@ fn run() -> Result<()> {
         Some("greedy") => cmd_greedy(&args),
         Some("bench") => cmd_bench(&args),
         Some("serve") => cmd_serve(&args),
+        Some("mcp") => cmd_mcp(&args),
         _ => {
             println!("{USAGE}");
             Ok(())
         }
     }
+}
+
+#[cfg(feature = "mcp")]
+fn cmd_mcp(args: &Args) -> Result<()> {
+    use tinyllm::mcp::{
+        is_loopback_addr, serve_http, serve_stdio, validate_http_security, McpOptions, McpState,
+    };
+
+    init_threads(args)?;
+    let (model, tok) = load(args)?;
+    let http_addr = args.get(&["--http"]).cloned();
+    let token = args
+        .get(&["--token", "--api-key"])
+        .cloned()
+        .or_else(|| std::env::var("TINYLLM_MCP_TOKEN").ok())
+        .or_else(|| std::env::var("TINYLLM_API_KEY").ok())
+        .filter(|k| !k.is_empty());
+    if let Some(addr) = &http_addr {
+        validate_http_security(addr, token.as_deref())?;
+    } else if let Some(t) = &token {
+        if t.len() < 32 {
+            return Err(Error::Invalid("MCP bearer token must be at least 32 characters".into()));
+        }
+    }
+    let opts = McpOptions {
+        bearer_token: token,
+        n_ctx: args.num(&["--ctx"], 2048)?,
+        max_tokens_cap: args.num(&["--max-tokens"], 512)?,
+        call_timeout: std::time::Duration::from_millis(args.num(&["--timeout-ms"], 30_000)?),
+        kv_f16: args.has("--kv-f16"),
+        loopback_only: http_addr.as_deref().is_some_and(is_loopback_addr),
+        ..McpOptions::default()
+    };
+    let state = Arc::new(McpState::new(model, tok, opts));
+    if let Some(addr) = http_addr {
+        let listener = TcpListener::bind(&addr)?;
+        eprintln!("tinyllm mcp listening on http://{}/mcp (stateless 2026-07-28)", listener.local_addr()?);
+        serve_http(listener, state)?;
+    } else {
+        serve_stdio(state)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "mcp"))]
+fn cmd_mcp(_args: &Args) -> Result<()> {
+    Err(Error::Invalid("MCP support is disabled in this build; recompile with `--features mcp`".into()))
 }
 
 fn main() -> ExitCode {
