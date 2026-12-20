@@ -744,8 +744,13 @@ fn tool_complete(
         repeat_last_n: 64,
         seed,
     });
-    let gen_opts =
-        GenOptions { max_new_tokens: max_tokens, add_bos: true, parse_special: false, stop_at_eos: true };
+    let gen_opts = GenOptions {
+        max_new_tokens: max_tokens,
+        add_bos: true,
+        parse_special: false,
+        stop_at_eos: true,
+        speculative_draft: 0,
+    };
 
     let mut filter = StopFilter::new(stop);
     let mut text = String::new();

@@ -93,3 +93,97 @@ fn callback_can_cancel_generation() {
     assert_eq!(st.finish, FinishReason::Cancelled);
     assert!(st.generated_tokens <= 3);
 }
+
+#[test]
+fn speculative_greedy_matches_standard_across_every_fixture() {
+    let fixtures = [
+        "tiny_f32.gguf",
+        "tiny_f16.gguf",
+        "tiny_q8_0.gguf",
+        "tiny_q4_0.gguf",
+        "tiny_qwen2_f32.gguf",
+        "tiny_q2_k.gguf",
+        "tiny_q3_k.gguf",
+        "tiny_q4_k.gguf",
+        "tiny_q5_k.gguf",
+        "tiny_q6_k.gguf",
+        "tiny_bpe.gguf",
+    ];
+    let repeated_prompt = "the thing is in the string and the thing is in the string";
+    let mut total_drafted = 0usize;
+    for name in fixtures {
+        let (m, t) = load(name);
+        let mut s_ref = Session::new(&m, 128).unwrap();
+        let mut sampler_ref = Sampler::new(SamplerParams { temperature: 0.0, ..Default::default() });
+        let opts_ref = GenOptions { max_new_tokens: 24, stop_at_eos: false, ..Default::default() };
+        let mut text_ref = String::new();
+        let st_ref = generate(&mut s_ref, &t, repeated_prompt, &opts_ref, &mut sampler_ref, &mut |c| {
+            text_ref.push_str(c);
+            true
+        })
+        .unwrap();
+
+        let mut s_spec = Session::new(&m, 128).unwrap();
+        let mut sampler_spec = Sampler::new(SamplerParams { temperature: 0.0, ..Default::default() });
+        let opts_spec =
+            GenOptions { max_new_tokens: 24, stop_at_eos: false, speculative_draft: 5, ..Default::default() };
+        let mut text_spec = String::new();
+        let st_spec = generate(&mut s_spec, &t, repeated_prompt, &opts_spec, &mut sampler_spec, &mut |c| {
+            text_spec.push_str(c);
+            true
+        })
+        .unwrap();
+
+        assert_eq!(st_spec.generated_ids, st_ref.generated_ids, "token mismatch on {name}");
+        assert_eq!(text_spec, text_ref, "decoded text mismatch on {name}");
+        assert_eq!(s_spec.pos(), s_ref.pos(), "final KV pos mismatch on {name}");
+        total_drafted += st_spec.spec_drafted;
+    }
+    assert!(total_drafted > 0, "expected prompt-lookup draft attempts across fixture suite");
+}
+
+#[test]
+fn speculative_respects_context_limit_and_truncate_consistency() {
+    let (m, t) = load("tiny_q8_0.gguf");
+    // Context window boundary parity (exact match right at n_ctx).
+    let mut s_ref = Session::new(&m, 20).unwrap();
+    let mut samp_ref = Sampler::new(SamplerParams { temperature: 0.0, ..Default::default() });
+    let opts_ref = GenOptions { max_new_tokens: 30, stop_at_eos: false, ..Default::default() };
+    let st_ref =
+        generate(&mut s_ref, &t, "the thing is the thing is", &opts_ref, &mut samp_ref, &mut |_| true)
+            .unwrap();
+
+    let mut s_spec = Session::new(&m, 20).unwrap();
+    let mut samp_spec = Sampler::new(SamplerParams { temperature: 0.0, ..Default::default() });
+    let opts_spec =
+        GenOptions { max_new_tokens: 30, stop_at_eos: false, speculative_draft: 5, ..Default::default() };
+    let st_spec =
+        generate(&mut s_spec, &t, "the thing is the thing is", &opts_spec, &mut samp_spec, &mut |_| true)
+            .unwrap();
+
+    assert_eq!(st_spec.generated_ids, st_ref.generated_ids);
+    assert_eq!(st_spec.finish, st_ref.finish);
+    assert_eq!(s_spec.pos(), s_ref.pos());
+
+    // Direct prefill_all_logits + truncate equivalence check.
+    let mut s1 = Session::new(&m, 32).unwrap();
+    let l1_a = s1.forward(1).unwrap().to_vec();
+    let l1_b = s1.forward(2).unwrap().to_vec();
+    let mut s2 = Session::new(&m, 32).unwrap();
+    let all = s2.prefill_all_logits(&[1, 2, 3, 4]).unwrap();
+    let v = m.cfg.vocab_size;
+    assert_eq!(s2.pos(), 4);
+    for (a, b) in l1_a.iter().zip(&all[..v]) {
+        assert!((a - b).abs() < 1e-5);
+    }
+    for (a, b) in l1_b.iter().zip(&all[v..2 * v]) {
+        assert!((a - b).abs() < 1e-5);
+    }
+    s2.truncate(2).unwrap();
+    assert_eq!(s2.pos(), 2);
+    let after_trunc = s2.forward(5).unwrap().to_vec();
+    let expected = s1.forward(5).unwrap().to_vec();
+    for (a, b) in after_trunc.iter().zip(&expected) {
+        assert!((a - b).abs() < 1e-5);
+    }
+}

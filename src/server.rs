@@ -572,6 +572,7 @@ fn serve_generation(
         add_bos: true,
         parse_special: common.parse_special,
         stop_at_eos: true,
+        speculative_draft: 0,
     };
     let mut filter = StopFilter::new(common.stop.clone());
 

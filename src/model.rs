@@ -499,6 +499,18 @@ impl<'m> Session<'m> {
         self.pos = 0;
     }
 
+    /// Rewind the KV cache cursor to `new_pos` (used by speculative decoding rollback).
+    pub fn truncate(&mut self, new_pos: usize) -> Result<()> {
+        if new_pos > self.pos {
+            return Err(Error::Invalid(format!(
+                "cannot truncate session pos {} forward to {new_pos}",
+                self.pos
+            )));
+        }
+        self.pos = new_pos;
+        Ok(())
+    }
+
     /// Process a prompt in batches, reusing every weight row across up to [`PREFILL_BATCH`]
     /// tokens, and return the logits for the **last** token only (intermediate logits are
     /// not computed). Equivalent to calling [`Session::forward`] for each token.
@@ -520,12 +532,40 @@ impl<'m> Session<'m> {
         }
         let mut chunks = tokens.chunks(PREFILL_BATCH).peekable();
         while let Some(chunk) = chunks.next() {
-            self.prefill_chunk(chunk, chunks.peek().is_none());
+            self.prefill_chunk(chunk, chunks.peek().is_none(), None);
         }
         Ok(&self.logits)
     }
 
-    fn prefill_chunk(&mut self, toks: &[u32], want_logits: bool) {
+    /// Process `tokens` in batches and return flattened `[tokens.len() * vocab_size]` logits
+    /// covering every token position (updating the session's last-token logits as well).
+    pub fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(Error::Invalid("prefill_all_logits needs at least one token".into()));
+        }
+        let vocab = self.model.cfg.vocab_size;
+        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= vocab) {
+            return Err(Error::Invalid(format!("token id {bad} out of range")));
+        }
+        if self.pos + tokens.len() > self.n_ctx {
+            return Err(Error::Invalid(format!(
+                "{} tokens do not fit: {} of {} context positions are used",
+                tokens.len(),
+                self.pos,
+                self.n_ctx
+            )));
+        }
+        let mut out = Vec::with_capacity(tokens.len() * vocab);
+        for chunk in tokens.chunks(PREFILL_BATCH) {
+            let off = out.len();
+            out.resize(off + chunk.len() * vocab, 0.0);
+            self.prefill_chunk(chunk, false, Some(&mut out[off..]));
+        }
+        self.logits.copy_from_slice(&out[(tokens.len() - 1) * vocab..]);
+        Ok(out)
+    }
+
+    fn prefill_chunk(&mut self, toks: &[u32], want_logits: bool, all_logits: Option<&mut [f32]>) {
         let m = self.model;
         let c = &m.cfg;
         let n = toks.len();
@@ -642,7 +682,12 @@ impl<'m> Session<'m> {
             }
         }
 
-        if want_logits {
+        if let Some(out) = all_logits {
+            for t in 0..n {
+                rmsnorm_into(&mut b.act_dim[t], &b.x[t * dim..(t + 1) * dim], &m.out_norm, c.rms_eps);
+            }
+            m.mm(out, &m.output, &b.act_dim[..n], &mut b.mm_scratch);
+        } else if want_logits {
             let last = n - 1;
             rmsnorm_into(&mut self.act_dim, &b.x[last * dim..(last + 1) * dim], &m.out_norm, c.rms_eps);
             m.mv(&mut self.logits, &m.output, &self.act_dim);

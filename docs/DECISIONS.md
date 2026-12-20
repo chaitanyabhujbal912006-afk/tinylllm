@@ -102,3 +102,18 @@ Decision: implement the MCP server in `src/mcp.rs` using `std` + the existing
 Revisit trigger: if `tinyllm` later needs stateful server-initiated sampling,
 elicitation (MRTR), or dynamic resources/subscriptions, switch `--features mcp` to
 `rmcp` `3.15+`.
+
+## P8 stretch feature: prompt-lookup speculative decoding (Option A)
+
+Choice: **Option A (Prompt-lookup speculative decoding)** over Option B (`wgpu`) or Option C (`Q8` KV cache).
+
+Why:
+- **Exact lossless parity & zero new dependencies:** `wgpu` pulls ~100+ graphics/shader crates
+  (unavailable offline in this build environment and inflating CI/MSRV complexity), whereas
+  prompt-lookup decoding uses `Session::prefill_all_logits` (`m.mm` across the draft window in one
+  weight read) + `Session::truncate` rollback with zero added dependencies or `unsafe`.
+- **Natural complement to P4 batched prefill & `--kv-f16`:** Since P4 already delivers F16 KV
+  (`0.96x pp / 1.23x tg` vs `llama.cpp` at 4k context) and fast tiled `mm` prefill (`2–5x` decode
+  bandwidth on `Q4_0`/`Q8_0`), verifying `k` draft tokens in one `mm` pass turns memory-bound decode
+  steps into higher-arithmetic-intensity batched passes on repetitive, summarization, and code-edit
+  prompts while guaranteeing identical greedy output.

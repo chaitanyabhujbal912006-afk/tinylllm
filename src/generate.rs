@@ -1,7 +1,7 @@
 //! The generation loop: prefill the prompt, then sample until a stop condition.
 
 use crate::error::{Error, Result};
-use crate::model::Session;
+use crate::model::{Session, PREFILL_BATCH};
 use crate::sampler::Sampler;
 use crate::tokenizer::{Tokenizer, Utf8Stream};
 use std::time::Instant;
@@ -12,11 +12,19 @@ pub struct GenOptions {
     pub add_bos: bool,
     pub parse_special: bool,
     pub stop_at_eos: bool,
+    /// Maximum number of prompt-lookup speculative draft tokens per step (`0` disables).
+    pub speculative_draft: usize,
 }
 
 impl Default for GenOptions {
     fn default() -> Self {
-        GenOptions { max_new_tokens: 128, add_bos: true, parse_special: true, stop_at_eos: true }
+        GenOptions {
+            max_new_tokens: 128,
+            add_bos: true,
+            parse_special: true,
+            stop_at_eos: true,
+            speculative_draft: 0,
+        }
     }
 }
 
@@ -38,6 +46,8 @@ pub struct GenStats {
     pub decode_secs: f64,
     pub finish: FinishReason,
     pub generated_ids: Vec<u32>,
+    pub spec_drafted: usize,
+    pub spec_accepted: usize,
 }
 
 impl GenStats {
@@ -130,23 +140,102 @@ pub fn run_with_stops(
     let mut stream = Utf8Stream::default();
     let mut generated: Vec<u32> = Vec::new();
     let mut finish = FinishReason::Length;
-    for _ in 0..opts.max_new_tokens {
-        let next = sampler.sample(&mut logits, &history);
-        if opts.stop_at_eos && (Some(next) == tok.eos || stop_ids.contains(&next)) {
-            finish = FinishReason::Stop;
-            break;
+    let mut spec_drafted = 0usize;
+    let mut spec_accepted = 0usize;
+
+    if opts.speculative_draft == 0 {
+        for _ in 0..opts.max_new_tokens {
+            let next = sampler.sample(&mut logits, &history);
+            if opts.stop_at_eos && (Some(next) == tok.eos || stop_ids.contains(&next)) {
+                finish = FinishReason::Stop;
+                break;
+            }
+            generated.push(next);
+            history.push(next);
+            let text = stream.push(&tok.token_bytes(next));
+            if !text.is_empty() && !on_text(&text) {
+                finish = FinishReason::Cancelled;
+                break;
+            }
+            if session.pos() >= session.n_ctx() {
+                break;
+            }
+            logits = session.forward(next)?.to_vec();
         }
-        generated.push(next);
-        history.push(next);
-        let text = stream.push(&tok.token_bytes(next));
-        if !text.is_empty() && !on_text(&text) {
-            finish = FinishReason::Cancelled;
-            break;
+    } else {
+        let vocab_len = logits.len();
+        let mut pending: Option<u32> = None;
+        'outer: while generated.len() < opts.max_new_tokens {
+            let next = match pending.take() {
+                Some(t) => t,
+                None => sampler.sample(&mut logits, &history),
+            };
+            if opts.stop_at_eos && (Some(next) == tok.eos || stop_ids.contains(&next)) {
+                finish = FinishReason::Stop;
+                break;
+            }
+            generated.push(next);
+            history.push(next);
+            let text = stream.push(&tok.token_bytes(next));
+            if !text.is_empty() && !on_text(&text) {
+                finish = FinishReason::Cancelled;
+                break;
+            }
+            if session.pos() >= session.n_ctx() {
+                break;
+            }
+            let remaining = opts.max_new_tokens - generated.len();
+            if remaining == 0 {
+                session.forward(next)?;
+                break;
+            }
+            let ctx_room = session.n_ctx() - session.pos();
+            let max_k = opts
+                .speculative_draft
+                .min(remaining)
+                .min(ctx_room.saturating_sub(1))
+                .min(PREFILL_BATCH.saturating_sub(1));
+            let draft = find_prompt_lookup_draft(&history, max_k);
+            if draft.is_empty() {
+                logits = session.forward(next)?.to_vec();
+                continue;
+            }
+
+            spec_drafted += draft.len();
+            let saved_pos = session.pos();
+            let mut verify = Vec::with_capacity(1 + draft.len());
+            verify.push(next);
+            verify.extend_from_slice(&draft);
+            let all_logits = session.prefill_all_logits(&verify)?;
+
+            for (i, &d) in draft.iter().enumerate() {
+                let mut row = all_logits[i * vocab_len..(i + 1) * vocab_len].to_vec();
+                let pred = sampler.sample(&mut row, &history);
+                let is_stop = opts.stop_at_eos && (Some(pred) == tok.eos || stop_ids.contains(&pred));
+                if pred == d && !is_stop {
+                    spec_accepted += 1;
+                    generated.push(pred);
+                    history.push(pred);
+                    let text = stream.push(&tok.token_bytes(pred));
+                    if !text.is_empty() && !on_text(&text) {
+                        session.truncate(saved_pos + 1 + i)?;
+                        finish = FinishReason::Cancelled;
+                        break 'outer;
+                    }
+                    if generated.len() >= opts.max_new_tokens {
+                        session.truncate(saved_pos + 1 + i + 1)?;
+                        break 'outer;
+                    }
+                } else {
+                    session.truncate(saved_pos + 1 + i)?;
+                    pending = Some(pred);
+                    continue 'outer;
+                }
+            }
+            // All `draft.len()` tokens accepted; final row predicts the following token.
+            let last_off = draft.len() * vocab_len;
+            logits = all_logits[last_off..last_off + vocab_len].to_vec();
         }
-        if session.pos() >= session.n_ctx() {
-            break;
-        }
-        logits = session.forward(next)?.to_vec();
     }
     let tail = stream.flush();
     if !tail.is_empty() {
@@ -159,5 +248,30 @@ pub fn run_with_stops(
         decode_secs: t1.elapsed().as_secs_f64(),
         finish,
         generated_ids: generated,
+        spec_drafted,
+        spec_accepted,
     })
+}
+
+fn find_prompt_lookup_draft(history: &[u32], max_draft: usize) -> Vec<u32> {
+    if max_draft == 0 || history.len() < 3 {
+        return Vec::new();
+    }
+    let len = history.len();
+    for n in [4usize, 3, 2] {
+        if len <= n {
+            continue;
+        }
+        let suffix = &history[len - n..];
+        let search_end = len - n;
+        for start in (0..search_end).rev() {
+            if &history[start..start + n] == suffix {
+                let end = (start + n + max_draft).min(len);
+                if end > start + n {
+                    return history[start + n..end].to_vec();
+                }
+            }
+        }
+    }
+    Vec::new()
 }

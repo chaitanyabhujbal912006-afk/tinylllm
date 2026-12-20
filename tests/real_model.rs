@@ -119,7 +119,13 @@ fn greedy_16_tokens_match() {
     };
     let mut session = Session::new(&model, 512).expect("Session::new failed");
     let mut sampler = Sampler::new(SamplerParams { temperature: 0.0, ..Default::default() });
-    let opts = GenOptions { max_new_tokens: 16, add_bos: false, parse_special: false, stop_at_eos: false };
+    let opts = GenOptions {
+        max_new_tokens: 16,
+        add_bos: false,
+        parse_special: false,
+        stop_at_eos: false,
+        speculative_draft: 0,
+    };
     let stats = run(&mut session, &tokenizer, PROMPT_IDS, &opts, &mut sampler, &mut |_| true)
         .expect("generation failed");
     assert_eq!(
@@ -128,4 +134,46 @@ fn greedy_16_tokens_match() {
         GREEDY_16, stats.generated_ids
     );
     println!("greedy 16 tokens match committed ids");
+}
+
+#[test]
+fn speculative_greedy_matches_standard_on_real_model() {
+    let Some((model, tokenizer)) = maybe_model_and_tokenizer() else {
+        return;
+    };
+    let prompts = [
+        "Summary of meeting notes:\n- Action item: deploy the Rust inference engine to staging.\n- Owner: engineering team.\n\nRepeated summary:\n- Action item:",
+        "def compute_total(items):\n    total = 0\n    for x in items:\n        total += x\n    return total\n\ndef compute_total_v2(items):\n    total = 0\n",
+    ];
+    for prompt in prompts {
+        let mut s_ref = Session::new(&model, 512).expect("Session::new");
+        let mut samp_ref = Sampler::new(SamplerParams { temperature: 0.0, ..Default::default() });
+        let opts_ref = GenOptions { max_new_tokens: 32, stop_at_eos: false, ..Default::default() };
+        let st_ref = tinyllm::generate::generate(
+            &mut s_ref,
+            &tokenizer,
+            prompt,
+            &opts_ref,
+            &mut samp_ref,
+            &mut |_| true,
+        )
+        .expect("standard gen");
+
+        let mut s_spec = Session::new(&model, 512).expect("Session::new");
+        let mut samp_spec = Sampler::new(SamplerParams { temperature: 0.0, ..Default::default() });
+        let opts_spec =
+            GenOptions { max_new_tokens: 32, stop_at_eos: false, speculative_draft: 5, ..Default::default() };
+        let st_spec = tinyllm::generate::generate(
+            &mut s_spec,
+            &tokenizer,
+            prompt,
+            &opts_spec,
+            &mut samp_spec,
+            &mut |_| true,
+        )
+        .expect("speculative gen");
+
+        assert_eq!(st_spec.generated_ids, st_ref.generated_ids, "real model greedy mismatch");
+        assert!(st_spec.spec_accepted > 0, "expected accepted speculative tokens on prompt");
+    }
 }

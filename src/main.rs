@@ -23,7 +23,8 @@ USAGE:
   tinyllm info <model.gguf> [--tensors]
   tinyllm gen <model.gguf> -p <prompt> [-n 64] [--temp 0.8] [--top-k 40] [--top-p 0.95]
                            [--repeat-penalty 1.0] [--seed N] [--ctx N] [--threads N]
-                           [--kv-f16] [--repack] [--no-bos] [--no-special] [--stats]
+                           [--kv-f16] [--repack] [--speculative] [--speculative-draft N]
+                           [--no-bos] [--no-special] [--stats]
   tinyllm chat <model.gguf> [--system TEXT] [-n 256] [--temp 0.8] [--top-k 40] [--top-p 0.95]
                             [--repeat-penalty 1.0] [--seed N] [--ctx N] [--threads N] [--kv-f16]
                             [--repack]
@@ -51,6 +52,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--seed",
     "--ctx",
     "--threads",
+    "--speculative-draft",
     "--ids",
     "--pp",
     "--tg",
@@ -179,11 +181,14 @@ fn cmd_gen(args: &Args) -> Result<()> {
         repeat_last_n: 64,
         seed: args.num(&["--seed"], 0x5eed)?,
     });
+    let speculative_draft: usize =
+        args.num(&["--speculative-draft"], if args.has("--speculative") { 5 } else { 0 })?;
     let opts = GenOptions {
         max_new_tokens: args.num(&["-n"], 64)?,
         add_bos: !args.has("--no-bos"),
         parse_special: !args.has("--no-special"),
         stop_at_eos: true,
+        speculative_draft,
     };
     print!("{prompt}");
     let out = std::io::stdout();
@@ -195,7 +200,7 @@ fn cmd_gen(args: &Args) -> Result<()> {
     })?;
     println!();
     if args.has("--stats") {
-        eprintln!(
+        eprint!(
             "prompt: {} tokens, {:.1} tok/s | generated: {} tokens, {:.1} tok/s | kernels: {} | threads: {}",
             stats.prompt_tokens,
             stats.prefill_tps(),
@@ -204,6 +209,10 @@ fn cmd_gen(args: &Args) -> Result<()> {
             quant::kernel_name(),
             rayon::current_num_threads()
         );
+        if stats.spec_drafted > 0 {
+            eprint!(" | spec: {}/{}", stats.spec_accepted, stats.spec_drafted);
+        }
+        eprintln!();
     }
     Ok(())
 }
@@ -250,7 +259,13 @@ fn cmd_greedy(args: &Args) -> Result<()> {
     let n_ctx: usize = args.num(&["--ctx"], 2048)?.min(model.cfg.ctx_len).max(ids.len() + n);
     let mut session = Session::new(&model, n_ctx)?;
     let mut sampler = Sampler::new(SamplerParams { temperature: 0.0, ..Default::default() });
-    let opts = GenOptions { max_new_tokens: n, add_bos: false, parse_special: false, stop_at_eos: false };
+    let opts = GenOptions {
+        max_new_tokens: n,
+        add_bos: false,
+        parse_special: false,
+        stop_at_eos: false,
+        speculative_draft: 0,
+    };
     let stats = greedy_run(&mut session, &tok, &ids, &opts, &mut sampler, &mut |_| true)?;
     println!("{}", serde_json::json!({"prompt": ids, "generated": stats.generated_ids}));
     Ok(())
@@ -375,6 +390,7 @@ fn cmd_chat(args: &Args) -> Result<()> {
             add_bos: true,
             parse_special: false,
             stop_at_eos: true,
+            speculative_draft: if args.has("--speculative") { 5 } else { 0 },
         };
         let mut session = Session::new_with_kv_f16(&model, n_ctx, args.has("--kv-f16"))?;
         let mut filter = StopFilter::new(stop_strings.clone());

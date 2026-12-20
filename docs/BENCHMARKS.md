@@ -134,3 +134,18 @@ Tuning `task_rows` in `src/ops.rs` (`~rows / (threads * 4)`, clamped `[16, 128]`
 Where `tinyllm` is below 90% of `llama.cpp`:
 * **Prefill (`pp64`) on `Q4_0` / `Q8_0` / `Q4_K_M` (0.28–0.52x):** `llama.cpp` uses wider GEMM microkernels (e.g., 4x8 / `Q4_0_4_8` interleaved K-groups processing 4–8 tokens per packed register tile without a post-GEMM scratch transpose pass, plus persistent thread-pool barriers across a layer instead of per-projection Rayon `par_chunks_mut` joins).
 * **Small-model decode on `Q4_0` (`125M`, 0.48–0.58x):** At `67 MiB`, weights largely fit in L3/system cache; `llama.cpp`'s `Q4_0_4_8` repacked layout unpacks 4-bit nibbles across 8 rows with fewer register unpack instructions than our 4-row `TILE=72` layout. On larger bandwidth-bound models (`TinyLlama Q8_0` `0.92x`, `TinyLlama Q4_0` `0.89–1.39x`, and 4k `--kv-f16` `0.96 / 1.23x`), `tinyllm` meets or exceeds the 90% target.
+
+## P8 prompt-lookup speculative decoding (`--speculative`, 2026-12-20)
+
+Measured greedy decode (`--temp 0 -n 32`) on `TinyLlama-1.1B` (`--speculative`, `max_draft=5`, 4->3->2-gram suffix lookup, verified in one `Session::prefill_all_logits` batched pass + `Session::truncate` rollback):
+
+| model / config | prompt style | standard (tok/s) | `--speculative` (tok/s) | accepted / drafted | speedup |
+|---|---|---|---|---|---|
+| `TinyLlama Q8_0` (`mmap`, 16T) | Factual ("The capital of France...") | 20.7 | 23.2 | 4 / 15 | **1.12x** |
+| `TinyLlama Q8_0` (`mmap`, 16T) | Code edit (`compute_total` -> `v2`) | 20.5 | 28.3 | 9 / 20 | **1.38x** |
+| `TinyLlama Q8_0` (`mmap`, 16T) | Meeting notes summarization | 20.8 | 29.0 | 14 / 34 | **1.39x** |
+| `TinyLlama Q4_0` (`--repack`, 4T) | Code edit (`compute_total` -> `v2`) | 29.0 | 30.5 | 9 / 22 | **1.05x** |
+| `TinyLlama Q4_0` (`--repack`, 4T) | Summarization (`Q4_0` changed case -> low match) | 26.4 | 20.6 | 4 / 20 | 0.78x |
+| `TinyLlama Q4_0` (`mmap`, 16T) | High-overlap copy/template block | 28.1 | 65.8 | 22 / 22 | **2.34x** |
+
+Takeaway: `--speculative` wins cleanly whenever drafts overlap prompt n-grams >= 40% (1.38x–2.34x); when drafts are mostly rejected (20% acceptance on `Q4_0` case-mismatch), verifying 5 rejected tokens adds prefill overhead, so prompt-lookup remains opt-in (`--speculative` / `--speculative-draft N`).
