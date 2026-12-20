@@ -18,7 +18,8 @@ GGUF file ──mmap──▶ model (forward pass) ──▶ sampler ──▶ t
   and `Q8_K` activation quantization, AVX2 kernels with runtime detection and a portable scalar fallback.
 * **Sampling:** greedy, temperature, top-k, top-p, repetition penalty, seeded and reproducible.
 * **Serving:** dependency-light OpenAI-compatible HTTP server (`/v1/completions`, `/v1/chat/completions`,
-  SSE streaming, API key, hard limits).
+  SSE streaming, API key, hard limits), plus an optional stateless **MCP server** (`tinyllm mcp`,
+  spec revision `2026-07-28`, `--features mcp`).
 * **Architectures:** `llama` (LLaMA/Mistral-style) and `qwen2` (biases + NeoX-style RoPE).
 
 > **Status: v0.1, verified on 11 synthetic models (incl. K-quants `Q2_K`–`Q6_K` and GPT-2 BPE) + TinyLlama-1.1B-Chat-v1.0 (`Q8_0` & `Q4_0`/`Q6_K`).**
@@ -70,7 +71,18 @@ tinyllm chat model-q8_0.gguf --system "You are helpful." -n 256
 tinyllm tokenize model-q8_0.gguf -p "hello world"
 
 # Throughput
-tinyllm bench model-q8_0.gguf --pp 128 --tg 64 --threads 4
+tinyllm bench model-q8_0.gguf --pp 128 --tg 64 --threads 4 --repack
+```
+
+### MCP server (spec `2026-07-28`)
+
+Build with `--features mcp` for stateless Model Context Protocol support over stdio or Streamable HTTP
+(`complete`, `tokenize`, `detokenize`, `model_info`; see [docs/MCP.md](docs/MCP.md)):
+
+```bash
+cargo build --release --features mcp
+tinyllm mcp model-q4_0.gguf                       # stdio (default)
+tinyllm mcp model-q4_0.gguf --http 127.0.0.1:8090 # stateless Streamable HTTP (/mcp)
 ```
 
 ### HTTP server
@@ -177,10 +189,11 @@ src/gguf.rs        GGUF parser (mmap, bounds checks)         src/quant.rs   f16,
 src/tokenizer.rs   SPM + GPT-2 BPE tokenizers, UTF-8 stream  src/ops.rs     matvec/matmat, norm, rope
 src/chat.rs        chat templates + injection defense        src/model.rs   config, weights, forward + prefill
 src/generate.rs    generation loop                           src/sampler.rs token sampling
-src/server.rs      HTTP server (/completions, /chat/...)     src/main.rs    CLI (`gen`, `chat`, `serve`, ...)
+src/server.rs      HTTP server (/completions, /chat/...)     src/mcp.rs     stateless MCP 2026-07-28 server (`mcp`)
+src/main.rs        CLI (`gen`, `chat`, `serve`, `mcp`, ...)
 tools/             fixture generators, NumPy reference, llama.cpp comparison tools
-tests/             81 tests + 3 gated real-model tests (numerical ref, BPE, HTTP, fuzzing)
-docs/              architecture, verification log, benchmarks, roadmap
+tests/             90+ tests + 3 gated real-model tests (numerical ref, BPE, HTTP, MCP, fuzzing)
+docs/              architecture, verification log, benchmarks, MCP guide, roadmap
 ```
 
 ## Develop
@@ -196,7 +209,7 @@ python tools/make_expected.py tests/fixtures     # regenerate expected logits fr
 
 * No IQ-quants (`IQ2`, `IQ3`, `IQ4`), no BF16, no MoE, no GPU.
 * Chat templating uses family detection rather than full arbitrary Jinja2 execution (custom tool-call/macro templates fall back or error cleanly; see [docs/DECISIONS.md](docs/DECISIONS.md)).
-* x86-64 AVX2 and a portable scalar path; no NEON kernels (the scalar path is used on ARM).
+* x86-64 AVX2/AVX-VNNI, AVX-512 VNNI (compiled, untested locally), ARM NEON (`+dotprod` `vdotq_s32` on CI `macos-14`), and portable scalar fallback (see [docs/TODO_HUMAN.md](docs/TODO_HUMAN.md)).
 * The mmap'd model file must not be modified or truncated while running.
 
 ## License
