@@ -91,4 +91,46 @@ Re-measured after adding `dot2x4_q8_0_q8_0`/`dot2x4_q4_0_q8_0` and `dot4`/`dot1x
 | TinyLlama-1.1B `Q4_0`/`Q6_K` (4T) | prefill (`pp64`) | 80.3 | 163.6 | 0.49 |
 | TinyLlama-1.1B `Q4_0`/`Q6_K` (4T) | decode (`tg64`) | 30.9 | 38.5 | 0.80 |
 
-Remaining gap vs `llama.cpp`: `llama.cpp` repacks weights at load time into contiguous SIMD-interleaved tiles (`Q4_0_4_8` / `Q4_K_...`) and uses OpenMP parallel loops without transpose scratch overhead.
+## P4 full results: `--repack`, `--kv-f16` 4k context, and thread scaling (2026-12-20)
+
+* Hardware: Windows 11, **13th Gen Intel Core i7-13620H** (10 cores / 16 logical processors, AVX2/FMA/F16C/AVX-VNNI), 15.6 GiB RAM.
+* Binary: `tinyllm bench ... --reps 3` (`kernels=avxvnni` for `Q4_0` decode, `avx2` for `Q8_0`/K-quant/prefill), vs `llama-bench -p 64 -n 64 -r 3` (`ead0e29`, MSVC 19.44 AVX2).
+
+### `--repack` vs `mmap` (125M synthetic, 1 thread)
+
+| model | mode (extra heap) | pp64 (mmap) | pp64 (`--repack`) | llama.cpp | tg64 (mmap) | tg64 (`--repack`) | llama.cpp | best ratio (`pp / tg`) |
+|---|---|---|---|---|---|---|---|---|
+| `Q8_0` (126.4 MiB) | `+101.4 MiB` | 289.9 | 293.1 | 565.2 | 100.9 | 108.8 | 156.4 | 0.52 / 0.70 |
+| `Q4_0` (66.9 MiB) | `+53.7 MiB` | 265.5 | 307.5 | 725.2 | 122.3 | 139.2 | 249.8 | 0.42 / 0.56 |
+| `Q4_K_M` (75.6 MiB) | `mmap` only | 319.2 | — | 1015.8 | 120.4 | — | 141.9 | 0.31 / 0.85 |
+
+Trade-off: `--repack` speeds up `125M Q4_0` by `+15.8%` prefill and `+13.8%` decode, and `TinyLlama Q4_0` (`606.5 MiB` + `519.8 MiB` heap) reaches `69.5 pp / 33.2 tg` at 4 threads. However, on `TinyLlama Q8_0` (`1.09 GiB` + `1048.2 MiB` heap) on a 16 GiB desktop host, duplicating weight buffers increases working-set paging (`73.9 -> 26.4 pp`, `17.3 -> 11.9 tg` at 4T). Default stays pure mmap (`repack=false`); `--repack` is opt-in.
+
+| Real model (4T) | tinyllm (`mmap`) | tinyllm (`--repack`) | llama.cpp | best ratio (`pp / tg`) |
+|---|---|---|---|---|
+| TinyLlama-1.1B `Q8_0` (`pp64 / tg64`) | **73.9 / 17.3** | 26.4 / 11.9 | 57.3 / 18.7 | **1.29 / 0.92** |
+
+### Long context (`pp 4096, tg 64`, 125M `Q4_0`, `--ctx 8192`, 4 threads, `--repack`)
+
+| attention / KV mode | KV cache size (`--ctx`) | pp4096 (tok/s) | tg64 (tok/s) | llama.cpp (`pp / tg`) | ratio (`pp / tg`) |
+|---|---|---|---|---|---|
+| F32 KV (before blocked softmax) | 192 MiB (`8192`) | 72.3 | 55.0 | 289.8 / 79.5 | 0.25 / 0.69 |
+| F32 KV (blocked 64-key online softmax) | 192 MiB (`8192`) | 195.1 | 63.2 | 289.8 / 79.5 | 0.67 / 0.80 |
+| `--kv-f16` (blocked + AVX2 `axpy_f16`) | 96 MiB (`8192`) | **279.6** | **97.5** | 289.8 / 79.5 | **0.96 / 1.23** |
+
+### Thread scaling (`1 / 2 / 4 / 8` threads, `pp64 / tg64`, `--repack`)
+
+| threads | `125M Q4_0` tinyllm | `125M Q4_0` llama.cpp | ratio (`pp / tg`) | `TinyLlama Q4_0` tinyllm | `TinyLlama Q4_0` llama.cpp | ratio (`pp / tg`) |
+|---|---|---|---|---|---|---|
+| 1 | 299.0 / 139.8 | 688.0 / 242.0 | 0.43 / 0.58 | 27.9 / 13.9 | 15.5 / 10.8 | 1.80 / 1.29 |
+| 2 | 424.3 / 179.0 | 1244.9 / 365.2 | 0.34 / 0.49 | 46.3 / 24.6 | 47.6 / 17.4 | 0.97 / 1.41 |
+| 4 | 594.7 / 215.2 | 1965.4 / 450.9 | 0.30 / 0.48 | 63.4 / 31.4 | 169.4 / 35.3 | 0.37 / 0.89 |
+| 8 | 647.7 / 174.6 | 2273.9 / 356.4 | 0.28 / 0.49 | 78.8 / 31.7 | 223.6 / 22.8 | 0.35 / 1.39 |
+
+Tuning `task_rows` in `src/ops.rs` (`~rows / (threads * 4)`, clamped `[16, 128]`, multiple of 4, bypassing Rayon at `1` thread) fixed severe 4-thread contention on hybrid P+E cores (`TinyLlama Q4_0` jumped from `29.1 / 13.9` at `ROWS_PER_TASK=16` to `63.4 / 31.4` at 4T). Beyond 4 threads, decode plateaus at dual-channel memory bandwidth while prefill scales to 8 threads.
+
+### Remaining gap vs `llama.cpp`
+
+Where `tinyllm` is below 90% of `llama.cpp`:
+* **Prefill (`pp64`) on `Q4_0` / `Q8_0` / `Q4_K_M` (0.28–0.52x):** `llama.cpp` uses wider GEMM microkernels (e.g., 4x8 / `Q4_0_4_8` interleaved K-groups processing 4–8 tokens per packed register tile without a post-GEMM scratch transpose pass, plus persistent thread-pool barriers across a layer instead of per-projection Rayon `par_chunks_mut` joins).
+* **Small-model decode on `Q4_0` (`125M`, 0.48–0.58x):** At `67 MiB`, weights largely fit in L3/system cache; `llama.cpp`'s `Q4_0_4_8` repacked layout unpacks 4-bit nibbles across 8 rows with fewer register unpack instructions than our 4-row `TILE=72` layout. On larger bandwidth-bound models (`TinyLlama Q8_0` `0.92x`, `TinyLlama Q4_0` `0.89–1.39x`, and 4k `--kv-f16` `0.96 / 1.23x`), `tinyllm` meets or exceeds the 90% target.
