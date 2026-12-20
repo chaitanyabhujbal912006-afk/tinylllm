@@ -50,6 +50,7 @@ pub struct AppState {
     pub tok: Tokenizer,
     pub opts: ServerOptions,
     kv_f16: bool,
+    write_timeout: Duration,
     chat_template: std::result::Result<ChatTemplate, String>,
     gen_lock: Mutex<()>,
     active: AtomicUsize,
@@ -64,6 +65,7 @@ impl AppState {
             tok,
             opts,
             kv_f16: false,
+            write_timeout: Duration::from_secs(30),
             chat_template,
             gen_lock: Mutex::new(()),
             active: AtomicUsize::new(0),
@@ -75,24 +77,33 @@ impl AppState {
         self.kv_f16 = kv_f16;
         self
     }
+
+    pub fn with_write_timeout(mut self, write_timeout: Duration) -> Self {
+        self.write_timeout = write_timeout;
+        self
+    }
 }
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADER_LINE: usize = 4096;
+const MAX_HEADERS: usize = 64;
 
-struct HttpError {
-    status: u16,
-    msg: String,
+#[derive(Debug, Clone)]
+pub struct HttpError {
+    pub status: u16,
+    pub msg: String,
 }
 
 fn err(status: u16, msg: impl Into<String>) -> HttpError {
     HttpError { status, msg: msg.into() }
 }
 
-struct Request {
-    method: String,
-    path: String,
-    authorization: Option<String>,
-    body: Vec<u8>,
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub authorization: Option<String>,
+    pub body: Vec<u8>,
 }
 
 /// Serve connections forever (until the listener errors).
@@ -102,6 +113,7 @@ pub fn serve(listener: TcpListener, state: Arc<AppState>) -> std::io::Result<()>
         if state.active.fetch_add(1, Ordering::SeqCst) >= state.opts.max_connections {
             state.active.fetch_sub(1, Ordering::SeqCst);
             let _ = write_json(&mut stream, 503, &error_body("server busy", "overloaded"));
+            graceful_close(&mut stream);
             continue;
         }
         let st = Arc::clone(&state);
@@ -163,21 +175,32 @@ fn graceful_close(stream: &mut TcpStream) {
     }
 }
 
-fn read_request(stream: &mut TcpStream, max_body: usize, timeout: Duration) -> Result<Request, HttpError> {
-    let deadline = Instant::now() + timeout;
-    // Each read may only wait for what is left of the overall deadline.
-    let timed_read = |stream: &mut TcpStream, buf: &mut [u8]| -> Result<usize, HttpError> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+struct TimedReader<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Read for TimedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(err(408, "request timed out"));
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "request timed out"));
         }
-        let _ = stream.set_read_timeout(Some(remaining));
-        match stream.read(buf) {
-            Ok(n) => Ok(n),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                Err(err(408, "request timed out"))
-            }
-            Err(_) => Err(err(400, "could not read request")),
+        let _ = self.stream.set_read_timeout(Some(remaining));
+        self.stream.read(buf)
+    }
+}
+
+/// Parse one HTTP/1.x request from any `Read` stream, enforcing header, line, count, and body bounds.
+pub fn parse_http_request<R: Read>(
+    reader: &mut R,
+    max_body: usize,
+) -> std::result::Result<Request, HttpError> {
+    let map_io = |e: std::io::Error| -> HttpError {
+        if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+            err(408, "request timed out")
+        } else {
+            err(400, "could not read request")
         }
     };
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
@@ -189,15 +212,21 @@ fn read_request(stream: &mut TcpStream, max_body: usize, timeout: Duration) -> R
         if buf.len() > MAX_HEADER_BYTES {
             return Err(err(431, "headers too large"));
         }
-        let n = timed_read(stream, &mut chunk)?;
+        let n = reader.read(&mut chunk).map_err(map_io)?;
         if n == 0 {
             return Err(err(400, "connection closed before request completed"));
         }
         buf.extend_from_slice(&chunk[..n]);
     };
+    if header_end > MAX_HEADER_BYTES {
+        return Err(err(431, "headers too large"));
+    }
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or("");
+    if request_line.len() > MAX_HEADER_LINE {
+        return Err(err(431, "request line too long"));
+    }
     let mut parts = request_line.split(' ');
     let (method, path, version) =
         (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -205,12 +234,25 @@ fn read_request(stream: &mut TcpStream, max_body: usize, timeout: Duration) -> R
         return Err(err(400, "malformed request line"));
     }
     let mut content_length = 0usize;
+    let mut saw_content_length = false;
     let mut authorization = None;
+    let mut header_count = 0usize;
     for line in lines {
+        if line.len() > MAX_HEADER_LINE {
+            return Err(err(431, "header line too large"));
+        }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return Err(err(431, "too many headers"));
+        }
         let Some((k, v)) = line.split_once(':') else { continue };
         let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
         match k.as_str() {
             "content-length" => {
+                if saw_content_length {
+                    return Err(err(400, "duplicate Content-Length"));
+                }
+                saw_content_length = true;
                 content_length = v.parse().map_err(|_| err(400, "invalid Content-Length"))?;
             }
             "transfer-encoding" => return Err(err(501, "chunked request bodies are not supported")),
@@ -226,7 +268,7 @@ fn read_request(stream: &mut TcpStream, max_body: usize, timeout: Duration) -> R
         body.truncate(content_length);
     }
     while body.len() < content_length {
-        let n = timed_read(stream, &mut chunk)?;
+        let n = reader.read(&mut chunk).map_err(map_io)?;
         if n == 0 {
             return Err(err(400, "body shorter than Content-Length"));
         }
@@ -239,6 +281,11 @@ fn read_request(stream: &mut TcpStream, max_body: usize, timeout: Duration) -> R
         authorization,
         body,
     })
+}
+
+fn read_request(stream: &mut TcpStream, max_body: usize, timeout: Duration) -> Result<Request, HttpError> {
+    let mut timed = TimedReader { stream, deadline: Instant::now() + timeout };
+    parse_http_request(&mut timed, max_body)
 }
 
 fn find_subsequence(h: &[u8], n: &[u8]) -> Option<usize> {
@@ -554,12 +601,21 @@ fn serve_generation(
         let mut started = false;
         let mut stopped_by_filter = false;
         let mut write_failed = false;
+        let stream_deadline = Instant::now() + state.write_timeout;
+        let timed_write = |s: &mut TcpStream, bytes: &[u8]| -> bool {
+            let rem = stream_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let _ = s.set_write_timeout(Some(rem));
+            s.write_all(bytes).and_then(|_| s.flush()).is_ok()
+        };
         let write_sse_head = |s: &mut TcpStream, started: &mut bool| -> bool {
             if *started {
                 return true;
             }
             let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-            if s.write_all(h.as_bytes()).is_err() {
+            if !timed_write(s, h.as_bytes()) {
                 return false;
             }
             *started = true;
@@ -568,7 +624,7 @@ fn serve_generation(
                     "data: {}\n\n",
                     make_chunk(json!({"role": "assistant", "content": ""}), "", None)
                 );
-                if s.write_all(role_ev.as_bytes()).is_err() {
+                if !timed_write(s, role_ev.as_bytes()) {
                     return false;
                 }
             }
@@ -579,7 +635,7 @@ fn serve_generation(
                 return false;
             }
             let ev = format!("data: {}\n\n", make_chunk(json!({"content": text}), text, None));
-            s.write_all(ev.as_bytes()).and_then(|_| s.flush()).is_ok()
+            timed_write(s, ev.as_bytes())
         };
         let res =
             run_with_stops(&mut session, &state.tok, prompt_ids, &opts, stop_ids, &mut sampler, &mut |t| {
@@ -600,15 +656,15 @@ fn serve_generation(
         }
         if !stopped_by_filter {
             let rest = filter.finish();
-            if !rest.is_empty() {
-                emit(stream, &rest, &mut started);
+            if !rest.is_empty() && !emit(stream, &rest, &mut started) {
+                return Ok(());
             }
         }
         let finish = if stopped_by_filter || stats.finish == FinishReason::Stop { "stop" } else { "length" };
-        let _ = write_sse_head(stream, &mut started);
-        let last = format!("data: {}\n\ndata: [DONE]\n\n", make_chunk(json!({}), "", Some(finish)));
-        let _ = stream.write_all(last.as_bytes());
-        let _ = stream.flush();
+        if write_sse_head(stream, &mut started) {
+            let last = format!("data: {}\n\ndata: [DONE]\n\n", make_chunk(json!({}), "", Some(finish)));
+            let _ = timed_write(stream, last.as_bytes());
+        }
         return Ok(());
     }
 

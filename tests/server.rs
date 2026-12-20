@@ -416,3 +416,64 @@ fn chat_completions_validation_and_injection_defense() {
         "expected unparsed literal specials to tokenize as character/subword pieces (plain={p_toks}, injected={i_toks})"
     );
 }
+
+#[test]
+fn http_parser_enforces_header_count_line_limit_and_duplicate_cl() {
+    use std::io::Cursor;
+    use tinyllm::server::parse_http_request;
+
+    // Duplicate Content-Length must be rejected (request-smuggling defense).
+    let dup = b"POST /v1/completions HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nhi";
+    assert_eq!(parse_http_request(&mut Cursor::new(&dup[..]), 1024).unwrap_err().status, 400);
+
+    // > 64 headers must be rejected with 431.
+    let mut many = String::from("GET /health HTTP/1.1\r\nHost: localhost\r\n");
+    for i in 0..70 {
+        many.push_str(&format!("X-H{i}: v\r\n"));
+    }
+    many.push_str("\r\n");
+    assert_eq!(parse_http_request(&mut Cursor::new(many.as_bytes()), 1024).unwrap_err().status, 431);
+
+    // Single header line > 4096 bytes must be rejected with 431.
+    let long_hdr = format!("GET /health HTTP/1.1\r\nX-Big: {}\r\n\r\n", "a".repeat(5000));
+    assert_eq!(parse_http_request(&mut Cursor::new(long_hdr.as_bytes()), 1024).unwrap_err().status, 431);
+
+    // Pipelined trailing bytes beyond Content-Length must be ignored rather than corrupting body.
+    let pipelined =
+        b"POST /v1/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}GET /health HTTP/1.1\r\n\r\n";
+    let parsed = parse_http_request(&mut Cursor::new(&pipelined[..]), 1024).unwrap();
+    assert_eq!(parsed.body, b"{}");
+}
+
+#[test]
+fn sse_write_deadline_cuts_off_long_stream_and_releases_lock() {
+    let model = Model::open(fixture("tiny_q8_0.gguf")).unwrap();
+    let tok = Tokenizer::from_gguf(model.gguf()).unwrap();
+    let opts = ServerOptions {
+        model_name: "tiny".into(),
+        api_key: None,
+        max_tokens_cap: 128,
+        n_ctx: 128,
+        max_body_bytes: 4096,
+        max_connections: 4,
+        request_timeout: Duration::from_secs(2),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(AppState::new(model, tok, opts).with_write_timeout(Duration::from_millis(2)));
+    std::thread::spawn(move || {
+        let _ = serve(listener, state);
+    });
+
+    // SSE stream with write_timeout = 2ms must stop early rather than blocking until length=128.
+    let r = http(
+        addr,
+        "POST",
+        "/v1/completions",
+        None,
+        Some(&json!({"prompt": "the thing", "max_tokens": 128, "temperature": 0, "stream": true})),
+    );
+    assert!(!r.body.contains("[DONE]") || r.status == 0);
+    // Lock must be released and server healthy right afterward.
+    assert_eq!(http(addr, "GET", "/health", None, None).status, 200);
+}
