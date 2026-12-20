@@ -51,3 +51,21 @@ cargo +nightly miri test --lib gguf:: quant::
 # Verify zero unsafe outside gguf and quant across tinyllm + inspect dependencies:
 cargo geiger --all-features
 ```
+
+## Release & Repository Operational Checklist (Human Action)
+
+- **GitHub Security Advisories:** Enable **Settings -> Code security -> Private vulnerability reporting**
+  so the workflow referenced in [`SECURITY.md`](../SECURITY.md) is live (and optionally add a
+  dedicated security contact email to `SECURITY.md`).
+- **`cargo-deny` / `cargo-audit` in CI:** Both tools require online crates.io advisory DB fetches
+  and could not execute locally behind the corporate/sandbox TLS root; confirm the `security` job
+  in `.github/workflows/ci.yml` passes green on GitHub Actions.
+- **Release Tag & crates.io Publish:** Creating `.github/workflows/release.yml` runs
+  `cargo publish --dry-run --locked` and uploads signed (`attest-build-provenance`) binaries +
+  `SHA256SUMS.txt` on any `v*.*.*` tag. When ready for the first release:
+  ```bash
+  git tag -a v0.1.0 -m "tinyllm v0.1.0"
+  git push origin v0.1.0
+  # Optional, once a crates.io API token is configured:
+  cargo publish --locked
+  ```
