@@ -13,6 +13,9 @@ categories = ["science", "command-line-utilities"]
 name = "tinyllm"
 path = "src/lib.rs"
 
+[features]
+mcp = []
+
 [[bin]]
 name = "tinyllm"
 path = "src/main.rs"

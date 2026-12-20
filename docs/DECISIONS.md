@@ -75,3 +75,30 @@ Decision: implement both in pure `std`:
 Revisit trigger: if we need to support arbitrary custom GGUF `tokenizer.chat_template`
 Jinja2 scripts (such as complex tool-calling or reasoning-tag logic not covered by
 the built-in families), add `minijinja` behind clear `encode_fragments` isolation.
+
+## 2026-12-20 — MCP server: pure-`std` JSON-RPC (`2026-07-28`) vs `rmcp`
+
+Discrepancy / choice: P5 asks to compare the official Rust MCP SDK (`rmcp`) against
+a hand-rolled JSON-RPC 2.0 layer targeting MCP specification `2026-07-28` (stateless
+core: no `initialize` handshake, no `Mcp-Session-Id`, per-request `_meta`,
+`server/discover`, and HTTP `Mcp-Method`/`Mcp-Name` routing headers). Checking
+`crates.io` / `docs.rs` confirms `rmcp` is at `3.15.0` (supporting `2026-07-28` and
+stateless Streamable HTTP), built on `tokio`, `axum`, `serde`, and `schemars`.
+
+Decision: implement the MCP server in `src/mcp.rs` using `std` + the existing
+`serde_json` dependency behind `[features] mcp = []`:
+
+- **Zero new runtime crates / MSRV 1.75 preserved:** adding `rmcp` (`3.15`) pulls in
+  `tokio`, `axum`, `hyper`, `tower`, and `schemars` (~150+ transitive crates), turns a
+  pure synchronous `std::net::TcpListener` / `rayon` engine async, breaks offline /
+  locked builds where `crates.io` TLS access is unavailable, and risks breaking CI's
+  `rustc 1.75` MSRV check.
+- **Exact `2026-07-28` surface control:** stateless MCP for 4 read-only inference tools
+  requires ~500 lines (`server/discover`, `tools/list`, `tools/call`, `ping`, stdio
+  NDJSON, and Streamable HTTP validating `Origin`/`Host`, >= 32-char bearer tokens,
+  `Mcp-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, and `_meta`), reusing our existing
+  synchronous `Model`/`Session`/`Tokenizer` code directly.
+
+Revisit trigger: if `tinyllm` later needs stateful server-initiated sampling,
+elicitation (MRTR), or dynamic resources/subscriptions, switch `--features mcp` to
+`rmcp` `3.15+`.
