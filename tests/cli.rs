@@ -48,3 +48,25 @@ fn info_with_tensors_lists_each_tensor() {
     assert!(stdout.lines().any(|l| l.contains("Q8_0") && l.contains("[")),
         "--tensors should list per-tensor name, type and dims");
 }
+
+#[test]
+fn gen_emits_text_and_stats() {
+    let out = tinyllm(&["gen", &fixture_arg(), "-p", "the thing is", "-n", "8", "--stats", "--seed", "1"]);
+    assert!(out.status.success(), "gen failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stdout.trim().is_empty(), "gen should echo the prompt and emit generated text");
+    assert!(stderr.contains("tok/s"), "gen --stats should report throughput");
+    assert!(stderr.contains("kernels:"), "gen --stats should report the active kernel");
+}
+
+#[test]
+fn tokenize_returns_json_array() {
+    let out = tinyllm(&["tokenize", &fixture_arg(), "-p", "hello world", "--no-bos"]);
+    assert!(out.status.success(), "tokenize failed: {}", String::from_utf8_lossy(&out.stderr));
+    let ids: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("tokenize should emit a JSON value");
+    assert!(ids.is_array(), "tokenize output should be a JSON array of ids");
+    assert!(ids.as_array().unwrap().iter().all(|v| v.is_u64()),
+        "every token id should be a number");
+}
