@@ -70,3 +70,35 @@ fn tokenize_returns_json_array() {
     assert!(ids.as_array().unwrap().iter().all(|v| v.is_u64()),
         "every token id should be a number");
 }
+
+#[test]
+fn greedy_is_deterministic_across_runs() {
+    let fix = &fixture_arg();
+    let run = |seed: &str| tinyllm(&["greedy", fix, "--ids", "1,2,3", "-n", "6", "--seed", seed]);
+    let a = run("7");
+    let b = run("7");
+    assert!(a.status.success() && b.status.success(), "greedy should exit 0: {}",
+        String::from_utf8_lossy(&b.stderr));
+    let payload: serde_json::Value = serde_json::from_slice(&a.stdout)
+        .expect("greedy should emit JSON");
+    assert_eq!(payload["prompt"], serde_json::json!([1, 2, 3]));
+    let generated = payload["generated"].as_array().expect("generated is an array");
+    assert_eq!(generated.len(), 6, "greedy should emit exactly max_new_tokens ids");
+    assert_eq!(String::from_utf8_lossy(&a.stdout), String::from_utf8_lossy(&b.stdout),
+        "greedy output must be deterministic for the same seed");
+}
+
+#[test]
+fn missing_required_value_exits_non_zero() {
+    let out = tinyllm(&["gen", &fixture_arg()]); // no -p <prompt>
+    assert!(!out.status.success(), "gen without -p should fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("error:") || err.contains("missing -p"),
+        "should report a clear error, got: {err}");
+}
+
+#[test]
+fn nonexistent_model_exits_non_zero() {
+    let out = tinyllm(&["info", "does-not-exist.gguf"]);
+    assert!(!out.status.success(), "info on a missing model should fail");
+}
