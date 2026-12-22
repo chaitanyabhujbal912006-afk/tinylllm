@@ -18,5 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Serving & MCP:** Multi-threaded OpenAI-compatible HTTP/SSE server (`POST /v1/completions`,
   `POST /v1/chat/completions`, `/v1/models`, `/health`) with `--api-key` and strict timeouts, plus
   optional stateless MCP `2026-07-28` server (`--features mcp`) over stdio and Streamable HTTP.
+- **Speculative Decoding & CLI Tests:** Prompt-lookup speculative decoding (`--speculative` /
+  `--speculative-draft N`) and small-draft-model speculative decoding (`--draft-model <draft.gguf>`,
+  `generate_with_draft`), plus end-to-end binary harness tests in `tests/cli.rs`.
 - **Hardening:** `#![forbid(unsafe_code)]` outside `gguf` and `quant`, HTTP/SSE header and write
   deadlines, fuzz targets (`fuzz/`) with seed corpora and regression tests, and `cargo-deny`/`cargo-audit` CI.

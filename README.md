@@ -156,7 +156,7 @@ src/main.rs        CLI (`info`, `gen`, `chat`, `bench`, `serve`, `mcp`)
 fuzz/              4 libFuzzer harnesses + seed corpora
 scripts/           benchmark SVG plotter (plot_benchmarks.py) + end-to-end demo (demo.sh)
 tools/             fixture generators, NumPy reference, llama.cpp comparison tools
-tests/             101 non-gated + 3 gated real-model tests (unit, ref, BPE, HTTP, MCP, fuzz regressions)
+tests/             113 non-gated (`--features mcp`; 107 default) + 4 gated real-model tests (CLI, ref, BPE, HTTP, MCP, fuzz)
 docs/              architecture, verification log, benchmarks, blog, MCP, security model, roadmap
 ```
 

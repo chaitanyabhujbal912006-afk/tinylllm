@@ -24,14 +24,15 @@ flowchart LR
 | module | responsibility | notes |
 |---|---|---|
 | `gguf` | parse header, metadata, tensor table; mmap tensor bytes | all lengths capped and bounds-checked; unsupported tensor types are listed by `info` but refused by the loader |
-| `quant` | f16 conversion, `Q8_0`/`Q4_0` & K-quants (`Q2_K`–`Q6_K`, `Q8_K`), activation quantization, dot kernels | scalar reference + AVX2/FMA/F16C kernels chosen at runtime; 4-row `Q8_0`/`Q4_0` kernels |
-| `ops` | `matvec`, `matmat`, RMSNorm, softmax, SiLU, RoPE | `Act` holds `Q8_0` and/or `Q8_K` quantized activations; rayon over output rows |
-| `model` | `Config`, weight binding + shape validation, `Session` (forward, prefill) | `llama` + `qwen2`; dense only |
+| `quant` | f16 conversion, `Q8_0`/`Q4_0` & K-quants (`Q2_K`–`Q6_K`, `Q8_K`), repacked tiles, SIMD dot kernels | scalar fallback + AVX2/FMA/F16C, VEX AVX-VNNI (`Q4_0` decode), gated AVX-512 VNNI, ARM NEON (`+dotprod`), 4-row & 2x4 tiled kernels |
+| `ops` | `matvec`/`matvec_packed`, `matmat`/`matmat_packed`, RMSNorm, softmax, SiLU, RoPE | `Act` holds `Q8_0` and/or `Q8_K` quantized activations; adaptive Rayon row chunks; optional 4-row interleaved weight repacking |
+| `model` | `Config`, weight binding + shape validation, `Session` (`forward`, `prefill`, `prefill_all_logits`, `truncate`) | `llama` + `qwen2`; F32 or `--kv-f16` KV cache; blocked 64-key online attention |
 | `tokenizer` | SentencePiece + GPT-2 byte-level BPE encode/decode, special tokens, streaming UTF-8 | mirrors `llama-vocab.cpp` SPM and `unicode.cpp` pre-tokenizers (`llama-bpe`, `qwen2`, `gpt-2`, `default`) |
 | `chat` | GGUF chat-template detection, rendering, history trimming, injection-safe encoding | ChatML, Llama-3, Zephyr/TinyLlama, Llama-2, Mistral, Gemma, Phi-3/4 via `encode_fragments` |
 | `sampler` | repetition penalty, temperature, top-k, top-p, greedy | xorshift64* PRNG, seedable |
-| `generate` | generation loop, stats, cancellation | streams text through `Utf8Stream`, optional EOG stop IDs |
-| `server` | HTTP/1.1 + SSE, OpenAI-style `/v1/completions` & `/v1/chat/completions` | `std::net`, bounded everything |
+| `generate` | generation loop, stats, cancellation, speculative decoding | streams text through `Utf8Stream`, optional EOG stop IDs, `--speculative` prompt-lookup and `--draft-model` verification |
+| `server` | HTTP/1.1 + SSE, OpenAI-style `/v1/completions` & `/v1/chat/completions` | `std::net`, bounded headers/body/deadlines/SSE writes, 503 graceful close |
+| `mcp` | stateless MCP `2026-07-28` server (feature `mcp`) | stdio NDJSON + Streamable HTTP (`/mcp`), Host/Origin checks, `complete`/`tokenize`/`detokenize`/`model_info` |
 
 ## The forward pass (one token, one layer)
 
@@ -75,9 +76,7 @@ After the last layer: `rmsnorm(output_norm)` → `output.weight` (or tied `token
 
 ## Safety notes
 
-* `unsafe` appears in exactly two places: the `mmap` call and the AVX2 intrinsics module. Every
-  intrinsic function asserts slice lengths before touching raw pointers and is only called after
-  runtime feature detection.
+* `#![forbid(unsafe_code)]` is enforced on every module outside `gguf` (`mmap`) and `quant` (SIMD intrinsics) — see [SECURITY_MODEL.md](SECURITY_MODEL.md). Every intrinsic function asserts slice lengths before touching raw pointers and is only called after runtime feature detection.
 * Model files are untrusted input: size limits on strings/arrays/counts, no allocation before
   validation, all tensor ranges checked against file length, shapes validated against the config.
   Tests truncate the header at many lengths and randomly corrupt thousands of files.

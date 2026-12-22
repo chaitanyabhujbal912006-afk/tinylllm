@@ -88,21 +88,26 @@ $ tinyllm gen models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf -p "Once upon a time in 
 Once upon a time in a magical forest there was a girl named Lily. Lily was very kind hearted and she loved to help people. One day, Lily had a dream that she was a fairy. She was flying through the clouds, playing with the flowers and dancing with the trees. She landed in a beautiful castle in the middle of a big forest. She saw a dragon flying over the castle, and the dragon said to her, "Lily, you are very pretty and kind, but you are not a fairy. You need to be careful." Lily was frightened and ran away from the castle. She heard a
 ```
 
-## Automated tests (cargo test, 81 non-gated + 3 gated = 84 tests)
+## Automated tests (cargo test, 107 default / 113 `--features mcp` non-gated + 4 gated)
 
 * `tests/reference.rs`: logits for all ten variants (five 64-dim + five 256-dim K-quants) vs committed
   NumPy-generated expectations (1e-4); incremental decode == full recompute (causality + KV cache);
-  tied embeddings; **batched prefill == token-by-token** including chunk boundaries and continuation.
+  tied embeddings; **batched prefill == token-by-token** including chunk boundaries and continuation;
+  `--repack` parity and `--kv-f16` KV cache parity.
 * `tests/k_quant.rs`: 20 hand-crafted `Q2_K`–`Q6_K` blocks dequantized vs `gguf.quants.dequantize`
   (`max_abs = 0.000e0`); K-quant `dot_q*_k_q8_k` vs dequantized reference; all K-quant rows in the
   five K-quant fixtures checked scalar vs AVX2 (`<= 1e-5`).
 * `tests/gguf_files.rs`: parse real fixtures; BPE fixture roundtrip across 106-string corpus and injection isolation; every truncation; 3 000 random header corruptions;
   150 corrupted files through the full loader; truncated tensor data.
-* `tests/generation.rs`: determinism, seed reproducibility, streaming == decode, context limits, cancel.
+* `tests/generation.rs`: determinism, seed reproducibility, streaming == decode, context limits, cancel,
+  `--speculative` prompt-lookup and `--draft-model` greedy parity across fixtures + `prefill_all_logits`/`truncate` checks.
+* `tests/cli.rs`: end-to-end `tinyllm` binary harness tests (`info`, `gen --stats`, `--draft-model`, `tokenize` JSON, `greedy`, `bench --json`, error exits).
+* `tests/fuzz_regressions.rs`: replays every seed under `fuzz/corpus/` and runs thousands of deterministic PRNG mutations on GGUF header parsing, SPM/BPE tokenization, `Sampler`, and `parse_http_request`.
+* `tests/mcp.rs` (`--features mcp`): stateless MCP `2026-07-28` stdio & Streamable HTTP conformance, auth/origin/host DNS-rebinding guards, queue bounds, and two-instance interchangeability.
 * `tests/server.rs`: routing, auth, OpenAI `/v1/completions` & `/v1/chat/completions` shapes, SSE deltas, stop sequences, validation, caps, prompt-injection isolation,
-  hostile HTTP (oversized body/headers, chunked bodies, bad lengths), slow-loris deadline, concurrency, connection cap.
+  hostile HTTP (header/line limits, duplicate `Content-Length`, chunked bodies, bad lengths), slow-loris & SSE write deadlines, concurrency, graceful 503 connection cap.
 * `tests/real_model.rs` (gated by `TINYLLM_TEST_MODEL` env var): tokenizer round-trip 20 strings,
-  logits top-10 match committed llama.cpp values (1e-3), greedy 16 tokens match committed ids.
+  logits top-10 match committed llama.cpp values (1e-3), greedy 16 tokens match committed ids, speculative prompt-lookup greedy parity.
 * Unit tests: f16 conversion exhaustive over all 65 536 values vs the `half` crate; kernel parity
   (scalar vs AVX2 vs dequantized reference for `Q8_0`/`Q4_0` and `Q2_K`–`Q6_K`, incl. worst-case saturation);
   `Q8_K` quantization round-trip and tie-rounding; tokenizer; sampler statistics.
