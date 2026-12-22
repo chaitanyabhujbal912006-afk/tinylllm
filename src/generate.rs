@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::model::{Session, PREFILL_BATCH};
-use crate::sampler::Sampler;
+use crate::sampler::{argmax, Sampler};
 use crate::tokenizer::{Tokenizer, Utf8Stream};
 use std::time::Instant;
 
@@ -111,9 +111,67 @@ pub fn run(
     run_with_stops(session, tok, prompt_ids, opts, &[], sampler, on_text)
 }
 
+/// Generate text using a smaller speculative `draft_session` paired with `session` (the target).
+///
+/// Greedy generation (`temperature <= 0`) matches non-speculative target output identically when
+/// both models use the same vocabulary.
+pub fn generate_with_draft(
+    session: &mut Session,
+    draft_session: &mut Session,
+    tok: &Tokenizer,
+    prompt: &str,
+    opts: &GenOptions,
+    sampler: &mut Sampler,
+    on_text: &mut dyn FnMut(&str) -> bool,
+) -> Result<GenStats> {
+    let ids = generate_ids(session, tok, prompt, opts)?;
+    run_with_draft(session, draft_session, tok, &ids, opts, &[], sampler, on_text)
+}
+
+/// Same as [`run`], using `draft_session` to propose up to `opts.speculative_draft` (default 5)
+/// tokens per step verified in one batched forward pass on `session`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_draft(
+    session: &mut Session,
+    draft_session: &mut Session,
+    tok: &Tokenizer,
+    prompt_ids: &[u32],
+    opts: &GenOptions,
+    stop_ids: &[u32],
+    sampler: &mut Sampler,
+    on_text: &mut dyn FnMut(&str) -> bool,
+) -> Result<GenStats> {
+    if session.vocab_size() != draft_session.vocab_size() {
+        return Err(Error::Invalid(format!(
+            "draft vocab size {} does not match target vocab size {}",
+            draft_session.vocab_size(),
+            session.vocab_size()
+        )));
+    }
+    let mut draft_opts = opts.clone();
+    if draft_opts.speculative_draft == 0 {
+        draft_opts.speculative_draft = 5;
+    }
+    run_impl(session, Some(draft_session), tok, prompt_ids, &draft_opts, stop_ids, sampler, on_text)
+}
+
 /// Same as [`run`], additionally treating any token ID in `stop_ids` as end-of-sequence.
 pub fn run_with_stops(
     session: &mut Session,
+    tok: &Tokenizer,
+    prompt_ids: &[u32],
+    opts: &GenOptions,
+    stop_ids: &[u32],
+    sampler: &mut Sampler,
+    on_text: &mut dyn FnMut(&str) -> bool,
+) -> Result<GenStats> {
+    run_impl(session, None, tok, prompt_ids, opts, stop_ids, sampler, on_text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_impl(
+    session: &mut Session,
+    mut draft_session: Option<&mut Session>,
     tok: &Tokenizer,
     prompt_ids: &[u32],
     opts: &GenOptions,
@@ -131,9 +189,21 @@ pub fn run_with_stops(
             prompt_ids.len()
         )));
     }
+    if let Some(ds) = draft_session.as_deref_mut() {
+        let draft_room = ds.n_ctx().saturating_sub(ds.pos());
+        if prompt_ids.len() > draft_room {
+            return Err(Error::Invalid(format!(
+                "prompt is {} tokens but only {draft_room} fit in the draft context window",
+                prompt_ids.len()
+            )));
+        }
+    }
     let mut history: Vec<u32> = prompt_ids.to_vec();
     let t0 = Instant::now();
     let mut logits: Vec<f32> = session.prefill(prompt_ids)?.to_vec();
+    if let Some(ds) = draft_session.as_deref_mut() {
+        ds.prefill(prompt_ids)?;
+    }
     let prefill_secs = t0.elapsed().as_secs_f64();
 
     let t1 = Instant::now();
@@ -143,7 +213,7 @@ pub fn run_with_stops(
     let mut spec_drafted = 0usize;
     let mut spec_accepted = 0usize;
 
-    if opts.speculative_draft == 0 {
+    if opts.speculative_draft == 0 && draft_session.is_none() {
         for _ in 0..opts.max_new_tokens {
             let next = sampler.sample(&mut logits, &history);
             if opts.stop_at_eos && (Some(next) == tok.eos || stop_ids.contains(&next)) {
@@ -187,22 +257,58 @@ pub fn run_with_stops(
             let remaining = opts.max_new_tokens - generated.len();
             if remaining == 0 {
                 session.forward(next)?;
+                if let Some(ds) = draft_session.as_deref_mut() {
+                    if ds.pos() < ds.n_ctx() {
+                        ds.forward(next)?;
+                    }
+                }
                 break;
             }
-            let ctx_room = session.n_ctx() - session.pos();
+            let saved_pos = session.pos();
+            let ctx_room = session.n_ctx() - saved_pos;
+            let draft_ctx_room =
+                draft_session.as_deref().map_or(usize::MAX, |ds| ds.n_ctx().saturating_sub(ds.pos()));
             let max_k = opts
                 .speculative_draft
                 .min(remaining)
                 .min(ctx_room.saturating_sub(1))
+                .min(draft_ctx_room.saturating_sub(1))
                 .min(PREFILL_BATCH.saturating_sub(1));
-            let draft = find_prompt_lookup_draft(&history, max_k);
+
+            let draft = if let Some(ds) = draft_session.as_deref_mut() {
+                if max_k >= 1 {
+                    let mut dl = ds.forward(next)?.to_vec();
+                    let mut toks = Vec::with_capacity(max_k);
+                    loop {
+                        let d = argmax(&dl);
+                        if opts.stop_at_eos && (Some(d) == tok.eos || stop_ids.contains(&d)) {
+                            break;
+                        }
+                        toks.push(d);
+                        if toks.len() >= max_k {
+                            break;
+                        }
+                        dl = ds.forward(d)?.to_vec();
+                    }
+                    toks
+                } else {
+                    Vec::new()
+                }
+            } else {
+                find_prompt_lookup_draft(&history, max_k)
+            };
+
             if draft.is_empty() {
                 logits = session.forward(next)?.to_vec();
+                if let Some(ds) = draft_session.as_deref_mut() {
+                    if ds.pos() == saved_pos && ds.pos() < ds.n_ctx() {
+                        ds.forward(next)?;
+                    }
+                }
                 continue;
             }
 
             spec_drafted += draft.len();
-            let saved_pos = session.pos();
             let mut verify = Vec::with_capacity(1 + draft.len());
             verify.push(next);
             verify.extend_from_slice(&draft);
@@ -219,20 +325,38 @@ pub fn run_with_stops(
                     let text = stream.push(&tok.token_bytes(pred));
                     if !text.is_empty() && !on_text(&text) {
                         session.truncate(saved_pos + 1 + i)?;
+                        if let Some(ds) = draft_session.as_deref_mut() {
+                            ds.truncate(saved_pos + 1 + i)?;
+                        }
                         finish = FinishReason::Cancelled;
                         break 'outer;
                     }
                     if generated.len() >= opts.max_new_tokens {
-                        session.truncate(saved_pos + 1 + i + 1)?;
+                        let keep_pos = saved_pos + 1 + i + 1;
+                        session.truncate(keep_pos)?;
+                        if let Some(ds) = draft_session.as_deref_mut() {
+                            if keep_pos > ds.pos() {
+                                ds.forward(pred)?;
+                            } else {
+                                ds.truncate(keep_pos)?;
+                            }
+                        }
                         break 'outer;
                     }
                 } else {
                     session.truncate(saved_pos + 1 + i)?;
+                    if let Some(ds) = draft_session.as_deref_mut() {
+                        ds.truncate(saved_pos + 1 + i)?;
+                    }
                     pending = Some(pred);
                     continue 'outer;
                 }
             }
-            // All `draft.len()` tokens accepted; final row predicts the following token.
+            // All `draft.len()` tokens accepted; sync draft KV cache past the final draft token
+            // when needed, and read target logits for the next token directly from `all_logits`.
+            if let Some(ds) = draft_session.as_deref_mut() {
+                ds.forward(*draft.last().expect("draft is non-empty"))?;
+            }
             let last_off = draft.len() * vocab_len;
             logits = all_logits[last_off..last_off + vocab_len].to_vec();
         }

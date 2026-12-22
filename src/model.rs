@@ -492,6 +492,9 @@ impl<'m> Session<'m> {
     pub fn n_ctx(&self) -> usize {
         self.n_ctx
     }
+    pub fn vocab_size(&self) -> usize {
+        self.model.cfg.vocab_size
+    }
     pub fn kv_cache_bytes(&self) -> usize {
         self.k_cache.byte_len() + self.v_cache.byte_len()
     }

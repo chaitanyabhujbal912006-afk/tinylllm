@@ -2,7 +2,7 @@
 
 mod common;
 use common::fixture;
-use tinyllm::generate::{generate, FinishReason, GenOptions};
+use tinyllm::generate::{generate, generate_with_draft, FinishReason, GenOptions};
 use tinyllm::model::{Model, Session};
 use tinyllm::sampler::{Sampler, SamplerParams};
 use tinyllm::tokenizer::Tokenizer;
@@ -186,4 +186,64 @@ fn speculative_respects_context_limit_and_truncate_consistency() {
     for (a, b) in after_trunc.iter().zip(&expected) {
         assert!((a - b).abs() < 1e-5);
     }
+}
+
+#[test]
+fn draft_model_speculative_greedy_matches_target_across_variants() {
+    let pairs = [
+        ("tiny_f32.gguf", "tiny_q4_0.gguf"),
+        ("tiny_f16.gguf", "tiny_q8_0.gguf"),
+        ("tiny_q8_0.gguf", "tiny_q4_0.gguf"),
+    ];
+    for (target_name, draft_name) in pairs {
+        let (mt, tok) = load(target_name);
+        let (md, _) = load(draft_name);
+
+        let mut st = Session::new(&mt, 128).unwrap();
+        let mut samp_ref = Sampler::new(SamplerParams { temperature: 0.0, ..Default::default() });
+        let opts_ref = GenOptions { max_new_tokens: 24, stop_at_eos: false, ..Default::default() };
+        let mut ref_text = String::new();
+        let res_ref = generate(&mut st, &tok, "the thing is", &opts_ref, &mut samp_ref, &mut |c| {
+            ref_text.push_str(c);
+            true
+        })
+        .unwrap();
+
+        let mut st_spec = Session::new(&mt, 128).unwrap();
+        let mut sd_spec = Session::new(&md, 128).unwrap();
+        let mut samp_spec = Sampler::new(SamplerParams { temperature: 0.0, ..Default::default() });
+        let opts_spec =
+            GenOptions { max_new_tokens: 24, stop_at_eos: false, speculative_draft: 5, ..Default::default() };
+        let mut spec_text = String::new();
+        let res_spec = generate_with_draft(
+            &mut st_spec,
+            &mut sd_spec,
+            &tok,
+            "the thing is",
+            &opts_spec,
+            &mut samp_spec,
+            &mut |c| {
+                spec_text.push_str(c);
+                true
+            },
+        )
+        .unwrap();
+
+        assert_eq!(res_spec.generated_ids, res_ref.generated_ids, "mismatch {target_name}/{draft_name}");
+        assert_eq!(spec_text, ref_text);
+        assert_eq!(st_spec.pos(), st.pos());
+        assert_eq!(sd_spec.pos(), st_spec.pos());
+        assert!(res_spec.spec_drafted > 0);
+    }
+
+    // Mismatched vocabularies (e.g., BPE vs SPM) are rejected cleanly.
+    let (mt, tok) = load("tiny_f32.gguf");
+    let (mb, _) = load("tiny_bpe.gguf");
+    let mut st = Session::new(&mt, 64).unwrap();
+    let mut sd = Session::new(&mb, 64).unwrap();
+    let mut samp = Sampler::new(SamplerParams { temperature: 0.0, ..Default::default() });
+    let err =
+        generate_with_draft(&mut st, &mut sd, &tok, "the", &GenOptions::default(), &mut samp, &mut |_| true)
+            .unwrap_err();
+    assert!(err.to_string().contains("vocab"), "unexpected err: {err}");
 }
