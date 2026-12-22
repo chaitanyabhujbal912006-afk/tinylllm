@@ -113,3 +113,32 @@ fn bench_json_emits_metrics() {
     }
     assert!(m["pp_tok_s"].is_number() && m["tg_tok_s"].is_number(), "throughput fields should be numbers");
 }
+
+#[test]
+fn gen_with_draft_model_matches_greedy_and_rejects_missing_draft() {
+    let target = fixture_arg();
+    let draft = fixture("tiny_q4_0.gguf").to_string_lossy().into_owned();
+    let baseline = tinyllm(&["gen", &target, "-p", "the thing is", "-n", "12", "--temp", "0"]);
+    assert!(baseline.status.success());
+
+    let spec = tinyllm(&[
+        "gen",
+        &target,
+        "--draft-model",
+        &draft,
+        "-p",
+        "the thing is",
+        "-n",
+        "12",
+        "--temp",
+        "0",
+        "--stats",
+    ]);
+    assert!(spec.status.success(), "draft gen failed: {}", String::from_utf8_lossy(&spec.stderr));
+    assert_eq!(spec.stdout, baseline.stdout, "draft-model greedy stdout must equal baseline");
+    let stderr = String::from_utf8_lossy(&spec.stderr);
+    assert!(stderr.contains("spec:"), "expected spec stats on stderr, got: {stderr}");
+
+    let bad = tinyllm(&["gen", &target, "--draft-model", "does-not-exist.gguf", "-p", "hi"]);
+    assert!(!bad.status.success(), "missing draft model must exit non-zero");
+}

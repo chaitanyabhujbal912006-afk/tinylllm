@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use tinyllm::chat::{ChatMessage, ChatTemplate};
 use tinyllm::error::{Error, Result};
-use tinyllm::generate::{generate, run as greedy_run, run_with_stops, GenOptions};
+use tinyllm::generate::{generate, generate_with_draft, run as greedy_run, run_with_stops, GenOptions};
 use tinyllm::model::{Model, Session};
 use tinyllm::sampler::{argmax, Sampler, SamplerParams};
 use tinyllm::server::{serve, AppState, ServerOptions, StopFilter};
@@ -24,7 +24,7 @@ USAGE:
   tinyllm gen <model.gguf> -p <prompt> [-n 64] [--temp 0.8] [--top-k 40] [--top-p 0.95]
                            [--repeat-penalty 1.0] [--seed N] [--ctx N] [--threads N]
                            [--kv-f16] [--repack] [--speculative] [--speculative-draft N]
-                           [--no-bos] [--no-special] [--stats]
+                           [--draft-model <draft.gguf>] [--no-bos] [--no-special] [--stats]
   tinyllm chat <model.gguf> [--system TEXT] [-n 256] [--temp 0.8] [--top-k 40] [--top-p 0.95]
                             [--repeat-penalty 1.0] [--seed N] [--ctx N] [--threads N] [--kv-f16]
                             [--repack]
@@ -53,6 +53,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--ctx",
     "--threads",
     "--speculative-draft",
+    "--draft-model",
     "--ids",
     "--pp",
     "--tg",
@@ -181,8 +182,9 @@ fn cmd_gen(args: &Args) -> Result<()> {
         repeat_last_n: 64,
         seed: args.num(&["--seed"], 0x5eed)?,
     });
-    let speculative_draft: usize =
-        args.num(&["--speculative-draft"], if args.has("--speculative") { 5 } else { 0 })?;
+    let draft_path = args.get(&["--draft-model"]);
+    let default_draft = if args.has("--speculative") || draft_path.is_some() { 5 } else { 0 };
+    let speculative_draft: usize = args.num(&["--speculative-draft"], default_draft)?;
     let opts = GenOptions {
         max_new_tokens: args.num(&["-n"], 64)?,
         add_bos: !args.has("--no-bos"),
@@ -192,12 +194,19 @@ fn cmd_gen(args: &Args) -> Result<()> {
     };
     print!("{prompt}");
     let out = std::io::stdout();
-    let stats = generate(&mut session, &tok, prompt, &opts, &mut sampler, &mut |t| {
+    let mut emit = |t: &str| {
         let mut l = out.lock();
         let _ = l.write_all(t.as_bytes());
         let _ = l.flush();
         true
-    })?;
+    };
+    let stats = if let Some(p) = draft_path {
+        let draft_model = Model::open_with_options(p, args.has("--repack"))?;
+        let mut draft_session = Session::new_with_kv_f16(&draft_model, n_ctx, args.has("--kv-f16"))?;
+        generate_with_draft(&mut session, &mut draft_session, &tok, prompt, &opts, &mut sampler, &mut emit)?
+    } else {
+        generate(&mut session, &tok, prompt, &opts, &mut sampler, &mut emit)?
+    };
     println!();
     if args.has("--stats") {
         eprint!(

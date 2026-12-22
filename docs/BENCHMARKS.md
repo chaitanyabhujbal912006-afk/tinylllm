@@ -149,3 +149,9 @@ Measured greedy decode (`--temp 0 -n 32`) on `TinyLlama-1.1B` (`--speculative`, 
 | `TinyLlama Q4_0` (`mmap`, 16T) | High-overlap copy/template block | 28.1 | 65.8 | 22 / 22 | **2.34x** |
 
 Takeaway: `--speculative` wins cleanly whenever drafts overlap prompt n-grams >= 40% (1.38x–2.34x); when drafts are mostly rejected (20% acceptance on `Q4_0` case-mismatch), verifying 5 rejected tokens adds prefill overhead, so prompt-lookup remains opt-in (`--speculative` / `--speculative-draft N`).
+
+### Small-draft-model variant (`--draft-model`)
+
+Pairing `TinyLlama-1.1B Q8_0` (target, `20.5–20.7 tok/s` solo at `16T`) with `TinyLlama-1.1B Q4_0` via `--draft-model`:
+- Code edit (`compute_total` -> `v2`): **23.5 tok/s** (`spec: 26/26`, **1.15x** speedup, bit-identical greedy output — even though both models are 1.1B / 22 layers).
+- Factual (`"The capital of France is"`): **18.6 tok/s** (`spec: 24/35`, `68.6%` acceptance; same-size 1.1B draft cost offsets verification latency when acceptance < ~75%, and batched `dot2x4` verification flips the documented `idx 8` near-tie in [VERIFICATION.md](VERIFICATION.md)). Smaller-layer draft models (e.g. `160M` drafting for `7B`) would amplify the draft-vs-verify ratio further.
